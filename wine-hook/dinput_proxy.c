@@ -36,6 +36,13 @@ static LONG g_mouse_stage; /* 0 need corner, 1 target after corner, 2 relative *
 static LONG g_mouse_prev_x, g_mouse_prev_y;
 static volatile BYTE g_mouse_btn[8];
 static volatile LONG g_state_calls, g_data_calls, g_overlay_hits, g_data_logged;
+/* Racer reads keyboard edges with DirectInput's buffered GetDeviceData path.
+   Keep a small FIFO of injected DIK transitions alongside the immediate state
+   used by the Rogue menus. */
+typedef struct { DWORD ofs, data, timestamp, sequence; } WingKeyEvent;
+#define WING_KEYQ_CAP 1024
+static WingKeyEvent g_keyq[WING_KEYQ_CAP];
+static volatile LONG g_keyq_w, g_keyq_r, g_keyq_seq;
 
 static void ilog(const char *fmt, ...) {
     static FILE *f;
@@ -146,9 +153,25 @@ static HRESULT WINAPI dev_GetDeviceState(void *self, DWORD cbData, void *data) {
 
 static HRESULT WINAPI dev_GetDeviceData(void *self, DWORD obj_size, void *data, DWORD *count, DWORD flags) {
     typedef HRESULT (WINAPI *f_t)(void *, DWORD, void *, DWORD *, DWORD);
+    DWORD capacity = count ? *count : 0;
     HRESULT hr = REAL(self, 10, f_t)(self, obj_size, data, count, flags);
     if (FAILED(hr)) { if (count) *count = 0; hr = 0; }
     InterlockedIncrement(&g_data_calls);
+    if (dev_kind(self) == DEV_KEYBOARD) {
+        if (data && count && obj_size == sizeof(WingKeyEvent)) {
+            DWORD n = *count < capacity ? *count : capacity;
+            WingKeyEvent *out = (WingKeyEvent *)data;
+            while (n < capacity) {
+                LONG r = g_keyq_r;
+                LONG w = g_keyq_w;
+                if (r == w) break;
+                out[n++] = g_keyq[r % WING_KEYQ_CAP];
+                if (!(flags & DIGDD_PEEK)) InterlockedIncrement(&g_keyq_r);
+                else break;
+            }
+            *count = n;
+        }
+    }
     if (InterlockedIncrement(&g_data_logged) <= 8)
         ilog("GetDeviceData hr=%08lx obj=%lu inout=%lu flags=%lu", hr, obj_size, count ? *count : 0, flags);
     return hr;
@@ -207,6 +230,15 @@ static DWORD WINAPI input_thread_fn(LPVOID unused) {
                 UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) & 0xff;
                 if (is_extended_vk(vk)) sc |= 0x80;
                 if (sc < 256) g_kbd[sc] = ev.kind == 1 ? 0x80 : 0;
+                LONG w = g_keyq_w;
+                if (w - g_keyq_r < WING_KEYQ_CAP) {
+                    LONG q = w % WING_KEYQ_CAP;
+                    g_keyq[q].ofs = sc;
+                    g_keyq[q].data = ev.kind == 1 ? 0x80 : 0;
+                    g_keyq[q].timestamp = GetTickCount();
+                    g_keyq[q].sequence = (DWORD)InterlockedIncrement(&g_keyq_seq);
+                    InterlockedIncrement(&g_keyq_w);
+                }
                 if (g_logged_events < 20) { g_logged_events++; ilog("DIK kind=%lu vk=%02lx scan=%02x", ev.kind, vk, sc); }
             } else if (ev.kind == 3) {
                 InterlockedExchange(&g_mouse_target_x, ev.x);

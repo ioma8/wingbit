@@ -13,6 +13,7 @@
 
 static HMODULE g_dg;
 static HRESULT (WINAPI *g_real_ddraw_create)(GUID *, LPDIRECTDRAW *, IUnknown *);
+static HRESULT (WINAPI *g_real_ddraw_enum_a)(LPDDENUMCALLBACKA, LPVOID);
 static HRESULT (WINAPI *g_real_ddraw_enum_ex_a)(LPDDENUMCALLBACKEXA, LPVOID, DWORD);
 static FILE *g_log;
 
@@ -37,6 +38,7 @@ static int load_real(void) {
     if (!g_dg) g_dg = LoadLibraryA("DDraw_dg.dll");
     if (!g_dg) { log_line("LoadLibrary DDraw_dg failed err=%lu", GetLastError()); return -1; }
     g_real_ddraw_create = (void *)GetProcAddress(g_dg, "DirectDrawCreate");
+    g_real_ddraw_enum_a = (void *)GetProcAddress(g_dg, "DirectDrawEnumerateA");
     g_real_ddraw_enum_ex_a = (void *)GetProcAddress(g_dg, "DirectDrawEnumerateExA");
     if (!g_real_ddraw_create) { log_line("No DirectDrawCreate in DDraw_dg"); return -1; }
     log_line("real ddraw loaded %p create=%p enum=%p", g_dg, g_real_ddraw_create, g_real_ddraw_enum_ex_a);
@@ -265,6 +267,8 @@ static int g_frame_tex_local[WINE_MAX_TEXTURES];
 static int g_frame_tex_global[WINE_MAX_TEXTURES];
 static int g_frame_ntex = 1;
 static uint32_t g_rs[256];
+static int g_scene_accum;
+static int g_scene_ready;
 static char g_scene_path[1024];
 static int g_scene_path_set;
 static int g_scene_write_fail;
@@ -349,6 +353,9 @@ static int scene_frame_tex(int gid) {
 static unsigned expand_channel(unsigned v, int bits) {
     if (bits >= 8) return v & 255;
     if (bits <= 0) return 0;
+    /* Racer's model textures use X1R5G5B5; the 1-bit alpha flag means
+       opaque (255), not half transparent. */
+    if (bits == 1) return v ? 255 : 0;
     return (v << (8 - bits)) | (v >> (2 * bits - 8));
 }
 
@@ -554,6 +561,46 @@ static void cap_draw(D3DPRIMITIVETYPE prim, DWORD fvf, const void *vertices, DWO
     g_scene_draws++;
 }
 
+static void cap_draw_indexed(D3DPRIMITIVETYPE prim, DWORD fvf, const void *vertices,
+                             DWORD vcount, const WORD *indices, DWORD icount) {
+    if (!g_in_frame || !vertices || !indices || !vcount || !icount) return;
+    if (fvf != 0x1c4u) {
+        if (g_scene_bad_draws < 5)
+            log_line("CAPTURE unsupported indexed fvf=%#lx prim=%d count=%lu", fvf, (int)prim, icount);
+        g_scene_bad_draws++;
+        return;
+    }
+    if (vcount > 4096 || icount > 4096) { g_scene_bad_draws++; return; }
+    int dp;
+    switch (prim) {
+        case D3DPT_POINTLIST: dp = 0; break;
+        case D3DPT_LINELIST: dp = 1; break;
+        case D3DPT_LINESTRIP: dp = 2; break;
+        case D3DPT_TRIANGLELIST: dp = 3; break;
+        case D3DPT_TRIANGLEFAN: dp = 4; break;
+        default:
+            if (g_unsupported_prim < 5) log_line("CAPTURE unsupported indexed prim=%d fvf=%#lx count=%lu", (int)prim, fvf, icount);
+            g_unsupported_prim++; g_scene_bad_draws++; return;
+    }
+    cap_state();
+    int lt = scene_frame_tex(g_cur_wtex);
+    cap_op7(lt);
+    const uint8_t *vp = (const uint8_t *)vertices;
+    for (DWORD k = 0; k < icount; k++) {
+        if (indices[k] >= vcount) {
+            log_line("CAPTURE indexed out of range idx=%u vcount=%lu", (unsigned)indices[k], vcount);
+            g_scene_bad_draws++;
+            return;
+        }
+        const uint8_t *p = vp + (size_t)indices[k] * 32;
+        cap_vertex(k, (const float *)(p + 0), (const uint32_t *)(p + 16),
+                   (const uint32_t *)(p + 20), (const float *)(p + 24));
+    }
+    uint32_t dw = 11u | ((uint32_t)dp << 8) | (icount << 16);
+    cap_u32(dw);
+    g_scene_draws++;
+}
+
 static int write_scene_file(void) {
     if (!g_scene_path_set) cap_init();
     char tmp[1100];
@@ -691,7 +738,9 @@ static int shm_write_scene(void) {
 
 static HRESULT STDMETHODCALLTYPE watch3_ViewportClear2(IDirect3DViewport3 *vp, DWORD count, D3DRECT *rects, DWORD flags, DWORD color, D3DVALUE z, DWORD stencil) {
     if (!g_in_frame) { /* menu front-end clears outside BeginScene */
-        g_frames++; cap_begin(); g_implicit_frame = 1; g_last_scene_ms = GetTickCount();
+        g_frames++; cap_begin(); g_implicit_frame = 1;
+        g_scene_accum = 1; g_scene_ready = 0;
+        g_last_scene_ms = GetTickCount();
     }
     log_line("VP_CLEAR2 count=%lu flags=%#lx color=%#lx z=%g stencil=%#lx rect0=%ld,%ld-%ld,%ld",
              count, flags, color, z, stencil,
@@ -721,16 +770,34 @@ static HRESULT STDMETHODCALLTYPE watch3_SetCurrentViewport(IDirect3DDevice3 *d, 
 }
 
 static HRESULT STDMETHODCALLTYPE watch3_begin(IDirect3DDevice3 *d) {
-    if (g_in_frame && g_implicit_frame) cap_end(); /* flush a menu frame delimited by clears */
+    if (g_in_frame && g_implicit_frame) { /* flush a menu frame delimited by clears */
+        cap_end();
+        g_scene_accum = 0;
+        g_scene_ready = 0;
+    }
     g_implicit_frame = 0;
-    g_frames++; cap_begin(); g_last_scene_ms = GetTickCount(); return 0; /* capture-only: no Wine rasterizer */
+    if (!g_scene_accum) {
+        g_frames++;
+        cap_begin();
+        g_scene_accum = 1;
+    } else {
+        /* Racer issues two BeginScene/EndScene passes per presented frame
+           (for example showroom/background, then vehicle-select UI).  Keep
+           both in one scene and publish only when DirectDraw flips. */
+        g_in_frame = 1;
+    }
+    g_scene_ready = 0;
+    g_last_scene_ms = GetTickCount(); return 0; /* capture-only: no Wine rasterizer */
 }
 static HRESULT STDMETHODCALLTYPE watch3_end(IDirect3DDevice3 *d) {
     if (g_frames <= 3 || (g_frames % 60) == 0)
         log_line("DEVICE3 end_scene frames=%lu draws=%lu indexed=%lu vb=%lu texsets=%lu states=%lu",
                  g_frames, g_draws, g_indexed, g_vb_draws, g_textures, g_states);
     HRESULT hr = 0; /* capture-only */
-    cap_end();
+    if (g_in_frame) {
+        g_in_frame = 0;
+        g_scene_ready = 1;
+    }
     g_implicit_frame = 0;
     g_last_scene_ms = GetTickCount();
     return hr;
@@ -768,7 +835,8 @@ static HRESULT STDMETHODCALLTYPE watch3_DrawPrimitive(IDirect3DDevice3 *d, D3DPR
 static HRESULT STDMETHODCALLTYPE watch3_DrawIndexedPrimitive(IDirect3DDevice3 *d, D3DPRIMITIVETYPE prim, DWORD fvf, void *v, DWORD vcount, WORD *idx, DWORD icount, DWORD flags) {
     g_indexed++;
     if (g_reported_draws < 20) { g_reported_draws++; log_line("d3_DrawIndexedPrimitive prim=%d fvf=%#lx vcount=%lu icount=%lu flags=%#lx ptr=%p idx=%p", (int)prim, fvf, vcount, icount, flags, v, idx); }
-    return 0; /* capture-only (indexed path unused) */
+    cap_draw_indexed(prim, fvf, v, vcount, idx, icount);
+    return 0; /* capture-only: Metal draws it */
 }
 static HRESULT STDMETHODCALLTYPE watch3_DrawPrimitiveVB(IDirect3DDevice3 *d, D3DPRIMITIVETYPE prim, struct IDirect3DVertexBuffer *vb, DWORD start, DWORD count, DWORD flags) {
     g_vb_draws++;
@@ -780,7 +848,6 @@ static HRESULT STDMETHODCALLTYPE watch3_DrawIndexedPrimitiveVB(IDirect3DDevice3 
     if (g_reported_draws < 20) { g_reported_draws++; log_line("d3_DrawIndexedPrimitiveVB prim=%d vb=%p icount=%lu flags=%#lx", (int)prim, vb, icount, flags); }
     return 0; /* capture-only (indexed VB path unused) */
 }
-
 typedef HRESULT (STDMETHODCALLTYPE *QueryInterface3_fn)(IDirect3DDevice3 *, REFIID, void **);
 static QueryInterface3_fn real3_QueryInterface;
 static HRESULT STDMETHODCALLTYPE watch3_QueryInterface(IDirect3DDevice3 *d, REFIID iid, void **out) {
@@ -957,12 +1024,23 @@ static void capture_primary(void) {
     snap_capture_once();
     InterlockedExchange(&capturing, 0);
 }
+static void flush_scene_for_present(void) {
+    if (!g_scene_ready || !g_scene_accum || g_in_frame) return;
+    g_in_frame = 1;
+    cap_end();
+    g_scene_accum = 0;
+    g_scene_ready = 0;
+}
 __declspec(dllexport) void WINAPI RogurePoll(void) {
     static DWORD last_poll;
     DWORD now = GetTickCount();
     if (now - last_poll < 32 || now - last_flip < 80) return;
     last_poll = now;
-    if (g_in_frame && g_implicit_frame && g_scene_draws > 0 && now - g_last_scene_ms > 120) cap_end();
+    if (g_in_frame && g_implicit_frame && g_scene_draws > 0 && now - g_last_scene_ms > 120) {
+        cap_end();
+        g_scene_accum = 0;
+        g_scene_ready = 0;
+    }
     capture_primary();
 }
 
@@ -981,7 +1059,9 @@ static HRESULT WINAPI copy##N(Type *self, RECT *dst, Type *src, RECT *rect, DWOR
 } \
 static HRESULT WINAPI present##N(Type *self, Type *target, DWORD flags) { \
     HRESULT hr = flip##N(self, target, flags); \
-    if (SUCCEEDED(hr) && self == primary##N) { last_flip = GetTickCount(); capture_primary(); } \
+    if (SUCCEEDED(hr) && self == primary##N) { \
+        last_flip = GetTickCount(); capture_primary(); flush_scene_for_present(); \
+    } \
     return hr; \
 }
 WATCH_FLIP(1, IDirectDrawSurface)
@@ -1348,5 +1428,15 @@ __declspec(dllexport) HRESULT WINAPI DirectDrawEnumerateExA(LPDDENUMCALLBACKEXA 
        uses the NULL-GUID primary display anyway, so report exactly that. */
     log_line("DirectDrawEnumerateExA stub flags=%#lx cb=%p ctx=%p", flags, cb, ctx);
     if (cb) cb(NULL, (LPSTR)"Primary Display Driver", (LPSTR)"Display", ctx, NULL);
+    return DD_OK;
+}
+
+__declspec(dllexport) HRESULT WINAPI DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx) {
+    if (!getenv("ROGURE_WINE_SCENE_SHM") && !getenv("ROGURE_WINE_SCENE_OUT")) {
+        if (load_real() || !g_real_ddraw_enum_a) return E_FAIL;
+        return g_real_ddraw_enum_a(cb, ctx);
+    }
+    log_line("DirectDrawEnumerateA stub cb=%p ctx=%p", cb, ctx);
+    if (cb) cb(NULL, (LPSTR)"Primary Display Driver", (LPSTR)"Display", ctx);
     return DD_OK;
 }

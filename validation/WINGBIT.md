@@ -50,3 +50,15 @@ The proxy now frees unused pixel buffers and COM references at frame boundaries,
 Run `./wine-hook/test.sh` with MinGW-w64 and Wine. The test uses 12,287 distinct one-pixel textures and checks pixel identity, pinned entries, full-frame overflow, compaction and COM reference balance.
 
 In a live Wine run after 4,370 captures, the highest slot used was 476. Frame 4,680 still carried 49 textures with zero overflow or bad draws.
+
+## Star Wars Episode I: Racer
+
+Validated on the same Apple M5 Pro with Wine Staging 11.7 and the GOG 1.0 Hotfix 3 game files. The main menu, Anakin profile, tournament flyover, vehicle selection, course screen, garage and a live Boonta Training Course race were navigated in the host window.
+
+[Composite vehicle select](screenshots/wgpu_racer_vehicle.webp) · [Live race HUD](screenshots/wgpu_racer_race.webp)
+
+Racer imports `DirectDrawEnumerateA` and draws almost all models through `IDirect3DDevice3::DrawIndexedPrimitive` with FVF `0x1c4` (XYZRHW, diffuse, specular, one texture) and 32-byte vertices. The proxy expands the index list and captures state before every draw. X1R5G5B5 1-bit alpha is opaque (255), not half-alpha; that fixed the translucent vehicle/menu geometry.
+
+Racer also sends two `BeginScene`/`EndScene` passes per presented frame in vehicle selection (60 primary `Flip` calls/s versus 120 device scenes/s). One pass builds the 3D showroom, background and pod; the other builds the character, statistics and text. The host was treating every `EndScene` as a full frame, clearing the color/depth targets and presenting each pass alone, which produced the flicker and missing HUD/polygon layers. Passes are now accumulated into one scene and published only on the primary surface's flip. The resulting vehicle-select scene is 155-160 draws at a steady 60 fps, and a live race showed the complete world plus HUD; speed changed from 0 to 119 after holding W.
+
+The device3 pass also uses DirectInput's buffered `GetDeviceData` path for keyboard edges. Both the immediate keyboard state and a small synthetic event FIFO are provided. During the final check the host reported 60/60 scenes per second while the game issued 120 scenes per second at the start transition, so the accumulation is required for Racer; the Rogue path remains on its own D3D7/Device3 capture path.
