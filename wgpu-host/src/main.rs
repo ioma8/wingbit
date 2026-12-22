@@ -4,7 +4,9 @@
 //! shared-memory scene mailbox and snap.raw menu snapshot, but every GPU call
 //! goes through wgpu (Metal, Vulkan, DX12 or GLES depending on platform).
 
+mod filter;
 mod input;
+mod lighting;
 mod renderer;
 mod scene;
 

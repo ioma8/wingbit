@@ -28,9 +28,9 @@ pub struct PostParams {
 impl PostParams {
     pub fn defaults(w: u32, h: u32) -> Self {
         Self {
-            screen: [1.0 / w as f32, 1.0 / h as f32, 0.26, 0.095],
+            screen: [1.0 / w as f32, 1.0 / h as f32, 0.32, 0.14],
             grade: [0.96, 1.10, 0.52, 0.56],
-            depth: [0.24, (h as f32 / 160.0).max(4.0), 0.055, 0.024],
+            depth: [0.52, (h as f32 / 85.0).max(5.0), 0.055, 0.024],
         }
     }
 
@@ -107,7 +107,7 @@ pub struct Renderer {
     pub frames_drawn: u64,
 }
 
-fn tex_desc(
+pub(crate) fn tex_desc(
     label: &'static str,
     w: u32,
     h: u32,
@@ -281,6 +281,7 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
             ..Default::default()
         });
         let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -599,6 +600,16 @@ impl Renderer {
             return;
         }
         self.size = [w, h];
+        // At the normal 1280x960 Retina window size, shade four subpixels
+        // per output pixel. Larger drawables already supply high resolution.
+        let scale = if u64::from(w) * u64::from(h) <= 1280 * 960
+            && w.max(h) <= self.device.limits().max_texture_dimension_2d / 2
+        {
+            2
+        } else {
+            1
+        };
+        let (w, h) = (w * scale, h * scale);
 
         let (msaa_color, msaa_view) = texture(
             &self.device,
@@ -648,7 +659,7 @@ impl Renderer {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         self.targets = Some(Targets {
-            size: [w, h],
+            size: self.size,
             msaa_color,
             msaa_view,
             resolved,
@@ -692,7 +703,8 @@ impl Renderer {
         let put = |aux: &mut Vec<u8>, i: usize, v: [f32; 4]| {
             aux[i * stride..i * stride + 16].copy_from_slice(bytemuck::bytes_of(&v));
         };
-        let [w, h] = self.size;
+        let tex = &self.targets.as_ref().unwrap().resolved;
+        let (w, h) = (tex.width(), tex.height());
         put(&mut aux, 1, [1.0 / w.div_ceil(4) as f32, 0.0, 0.0, 0.0]);
         put(&mut aux, 2, [0.0, 1.0 / h.div_ceil(4) as f32, 0.0, 0.0]);
         self.queue.write_buffer(&self.globals.aux_buf, 0, &aux);
@@ -714,34 +726,7 @@ impl Renderer {
             }
             let key = content_hash(t);
             if !self.texture_cache.contains_key(&key) {
-                let (tex, view) = texture(
-                    &self.device,
-                    "scene texture",
-                    t.w,
-                    t.h,
-                    wgpu::TextureFormat::Bgra8Unorm,
-                    1,
-                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                );
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &t.pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(t.w * 4),
-                        rows_per_image: Some(t.h),
-                    },
-                    wgpu::Extent3d {
-                        width: t.w,
-                        height: t.h,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                let (tex, view) = crate::filter::upload(&self.device, &self.queue, t);
                 let views = [&view, dummy_depth, dummy_color];
                 let bg = Self::create_tex_bg(
                     &self.device,
@@ -853,7 +838,8 @@ impl Renderer {
     ) -> Result<(), String> {
         self.resize(self.size);
         let [w, h] = self.size;
-        let dec = decode_scene(scene, w, h)?;
+        let mut dec = decode_scene(scene, w, h)?;
+        crate::lighting::reconstruct(&mut dec, w as f32 / h as f32);
         if dec.unsupported_prims > 0 {
             return Err(format!("unsupported primitives: {}", dec.unsupported_prims));
         }
@@ -862,7 +848,8 @@ impl Renderer {
         }
         self.write_globals_scene(&dec)?;
 
-        let post = PostParams::defaults(w, h);
+        let target = &self.targets.as_ref().unwrap().resolved;
+        let post = PostParams::defaults(target.width(), target.height());
         self.write_post_globals(&post);
 
         let texture_keys = self.upload_scene_textures(scene);
