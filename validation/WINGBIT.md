@@ -26,16 +26,18 @@ Each pair uses the same scene stream at 1280 × 960. The revised renderer remove
 | Mos Eisley | ![Previous flight](screenshots/old-desert.jpg) | ![Revised flight](screenshots/new-desert.jpg) |
 | Level selection | ![Previous lettering](screenshots/old-hangar.jpg) | ![Revised lettering](screenshots/new-hangar.jpg) |
 
-## Surface lighting and high-resolution rendering
+## Supersampling, texture filtering, and rejected relighting
 
-| Scene | Previous grade | New lighting and filtering |
+At 1280 × 960 the renderer shades a 2560 × 1920 image with 4× MSAA before resolving to the output. Windows above 1,228,800 pixels stay at native drawable resolution with 4× MSAA to limit memory use. A loop alternating three captured mission frames reached 60 fps after warm-up on the M5 Pro. The live level selection screen also ran at about 60 fps.
+
+The game supplies projected vertices but no surface normals. A temporary normal-reconstruction pass was removed after visual validation: reconstructed per-face normals, even after shared-corner averaging, exposed the original desert triangulation as visible bands and made the X-wing look faceted. The left image below is the restored, texture-led grade; the right image is the rejected relighting and is not active.
+
+| Scene | Restored grade | Rejected relighting |
 | --- | --- | --- |
-| Hangar | ![Before](screenshots/lighting-grade-craft.jpg) | ![After](screenshots/lighting-new-craft.jpg) |
-| Desert | ![Before](screenshots/lighting-grade-desert.jpg) | ![After](screenshots/lighting-new-desert.jpg) |
+| Hangar | ![Restored](screenshots/lighting-grade-craft.jpg) | ![Rejected](screenshots/lighting-new-craft.jpg) |
+| Desert | ![Restored](screenshots/lighting-grade-desert.jpg) | ![Rejected](screenshots/lighting-new-desert.jpg) |
 
-The image pairs use identical captured geometry and camera positions. At 1280 × 960 the renderer shades a 2560 × 1920 image with 4× MSAA before resolving to the output. Windows above 1,228,800 pixels stay at native drawable resolution with 4× MSAA to limit memory use. A loop alternating three captured mission frames reached 60 fps after warm-up on the M5 Pro. The live level selection screen also ran at about 60 fps.
-
-The game supplies projected vertices. Wingbit assumes a 60-degree vertical field of view to estimate view-space normals, smooths shared corners and uses depth state to distinguish landscape and object passes. Lighting and reflections are approximations. Screen-space shadows can only use visible geometry. The original meshes and textures still determine the silhouettes and available detail. Small textures use a cached 2× cubic enlargement and a mip chain with 8× anisotropic filtering.
+Wingbit does not subdivide or add geometry; it renders the triangles in the capture unchanged. Small textures use a cached 2× cubic enlargement with a mip chain and 8× anisotropic filtering.
 
 ## Texture lifetime regression
 

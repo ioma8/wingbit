@@ -28,9 +28,9 @@ pub struct PostParams {
 impl PostParams {
     pub fn defaults(w: u32, h: u32) -> Self {
         Self {
-            screen: [1.0 / w as f32, 1.0 / h as f32, 0.32, 0.14],
+            screen: [1.0 / w as f32, 1.0 / h as f32, 0.26, 0.095],
             grade: [0.96, 1.10, 0.52, 0.56],
-            depth: [0.52, (h as f32 / 85.0).max(5.0), 0.055, 0.024],
+            depth: [0.24, (h as f32 / 160.0).max(4.0), 0.055, 0.024],
         }
     }
 
@@ -838,8 +838,7 @@ impl Renderer {
     ) -> Result<(), String> {
         self.resize(self.size);
         let [w, h] = self.size;
-        let mut dec = decode_scene(scene, w, h)?;
-        crate::lighting::reconstruct(&mut dec, w as f32 / h as f32);
+        let dec = decode_scene(scene, w, h)?;
         if dec.unsupported_prims > 0 {
             return Err(format!("unsupported primitives: {}", dec.unsupported_prims));
         }

@@ -6,7 +6,6 @@
 
 mod filter;
 mod input;
-mod lighting;
 mod renderer;
 mod scene;
 
