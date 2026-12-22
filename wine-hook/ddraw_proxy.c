@@ -902,6 +902,9 @@ static int snap_mask_bits(uint32_t m) { int b = 0; while (m) { b += (int)(m & 1)
 static uint8_t *g_snap_buf, *g_snap_last;
 static size_t g_snap_cap, g_snap_lastsz;
 static int g_snap_logged;
+static uint32_t g_snap16_lut[65536];
+static uint32_t g_snap16_rm, g_snap16_gm, g_snap16_bm, g_snap16_am;
+static int g_snap16_lut_valid;
 
 static HWND input_game_window(void); /* defined in the input section below */
 static uint8_t *g_gdi_buf;
@@ -969,16 +972,36 @@ static void snap_capture_once(void) {
             if (g_snap_buf) {
                 int rs = snap_mask_shift(rm), gs = snap_mask_shift(gm), bs = snap_mask_shift(bm), as = snap_mask_shift(am);
                 int rb = snap_mask_bits(rm), gb = snap_mask_bits(gm), bb = snap_mask_bits(bm), ab = snap_mask_bits(am);
-                for (uint32_t y = 0; y < h; y++) {
-                    const uint8_t *row = (const uint8_t *)sd.lpSurface + (ptrdiff_t)y * sd.lPitch;
-                    for (uint32_t x = 0; x < w; x++) {
-                        uint32_t v = (bits == 16) ? ((const uint16_t *)row)[x] : ((const uint32_t *)row)[x];
-                        uint32_t rr = expand_channel((v & rm) >> rs, rb);
-                        uint32_t gg = expand_channel((v & gm) >> gs, gb);
-                        uint32_t bl = expand_channel((v & bm) >> bs, bb);
-                        uint32_t aa = am ? expand_channel((v & am) >> as, ab) : 255;
-                        size_t o = ((size_t)y * w + x) * 4;
-                        g_snap_buf[o] = (uint8_t)rr; g_snap_buf[o + 1] = (uint8_t)gg; g_snap_buf[o + 2] = (uint8_t)bl; g_snap_buf[o + 3] = (uint8_t)aa;
+                if (bits == 16) {
+                    if (!g_snap16_lut_valid || g_snap16_rm != rm || g_snap16_gm != gm
+                        || g_snap16_bm != bm || g_snap16_am != am) {
+                        for (uint32_t v = 0; v < 65536; v++) {
+                            uint32_t rr = expand_channel((v & rm) >> rs, rb);
+                            uint32_t gg = expand_channel((v & gm) >> gs, gb);
+                            uint32_t bl = expand_channel((v & bm) >> bs, bb);
+                            uint32_t aa = am ? expand_channel((v & am) >> as, ab) : 255;
+                            g_snap16_lut[v] = rr | (gg << 8) | (bl << 16) | (aa << 24);
+                        }
+                        g_snap16_rm = rm; g_snap16_gm = gm; g_snap16_bm = bm; g_snap16_am = am;
+                        g_snap16_lut_valid = 1;
+                    }
+                    for (uint32_t y = 0; y < h; y++) {
+                        const uint16_t *row = (const uint16_t *)((const uint8_t *)sd.lpSurface + (ptrdiff_t)y * sd.lPitch);
+                        uint32_t *out = (uint32_t *)g_snap_buf + (size_t)y * w;
+                        for (uint32_t x = 0; x < w; x++) out[x] = g_snap16_lut[row[x]];
+                    }
+                } else {
+                    for (uint32_t y = 0; y < h; y++) {
+                        const uint8_t *row = (const uint8_t *)sd.lpSurface + (ptrdiff_t)y * sd.lPitch;
+                        for (uint32_t x = 0; x < w; x++) {
+                            uint32_t v = ((const uint32_t *)row)[x];
+                            uint32_t rr = expand_channel((v & rm) >> rs, rb);
+                            uint32_t gg = expand_channel((v & gm) >> gs, gb);
+                            uint32_t bl = expand_channel((v & bm) >> bs, bb);
+                            uint32_t aa = am ? expand_channel((v & am) >> as, ab) : 255;
+                            size_t o = ((size_t)y * w + x) * 4;
+                            g_snap_buf[o] = (uint8_t)rr; g_snap_buf[o + 1] = (uint8_t)gg; g_snap_buf[o + 2] = (uint8_t)bl; g_snap_buf[o + 3] = (uint8_t)aa;
+                        }
                     }
                 }
                 IDirectDrawSurface7_Unlock(s, NULL);
