@@ -19,47 +19,26 @@ pub const MAX_DRAW_STATES: usize = 16384;
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct PostParams {
-    pub p0: [f32; 4],
-    pub p1: [f32; 4],
-    pub p2: [f32; 4],
-    pub p3: [f32; 4],
-    pub p4: [f32; 4],
-    pub p5: [f32; 4],
-    pub p6: [f32; 4],
-    pub p7: [f32; 4],
-    pub p8: [f32; 4],
-    pub p9: [f32; 4],
-    pub p10: [f32; 4],
-    pub p11: [f32; 4],
-    pub p12: [f32; 4],
+    // Packed vectors match PostParams in shader.wgsl.
+    screen: [f32; 4],
+    grade: [f32; 4],
+    depth: [f32; 4],
 }
 
 impl PostParams {
     pub fn defaults(w: u32, h: u32) -> Self {
         Self {
-            p0: [0.26, 0.60, 0.18, 1.16],
-            p1: [1.0, 0.10, 0.17, 0.18],
-            p2: [0.02, 0.25, 0.80, 2.0],
-            p3: [1.0 / w as f32, 1.0 / h as f32, 0.3, 0.45],
-            p4: [0.0012, 0.10, 2.0, 0.0],
-            p5: [0.018, 0.8, 0.16, 0.014],
-            p6: [0.35, 0.035, 0.82, 0.0],
-            p7: [0.35, f32::max(4.0, h as f32 / 180.0), 0.22, 0.0],
-            p8: [0.65, 0.0, 0.0, 0.0],
-            p9: [0.08, 30.0, 0.05, 0.0],
-            p10: [0.42, 0.0, 0.0, 0.0],
-            p11: [0.30, 0.22, 0.38, 0.0],
-            p12: [0.06, 0.035, 1.2, 0.0],
+            screen: [1.0 / w as f32, 1.0 / h as f32, 0.26, 0.095],
+            grade: [0.96, 1.10, 0.52, 0.56],
+            depth: [0.24, (h as f32 / 160.0).max(4.0), 0.055, 0.024],
         }
     }
 
-    /// The same depth-free flags used by metal/src/replay.mm's snapshot path.
     pub fn for_snapshot(&mut self) {
-        self.p7[0] = 0.0;
-        self.p7[2] = 0.0;
-        self.p7[3] = 0.0;
-        self.p9 = [0.0; 4];
-        self.p12[0] = 0.0;
+        self.depth = [0.0; 4];
+        self.screen[2] = 0.0;
+        self.screen[3] = 0.0;
+        self.grade = [1.0, 1.0, 1.0, 1.0];
     }
 }
 
@@ -80,16 +59,6 @@ struct Targets {
     resolved_view: wgpu::TextureView,
     depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
-    bloom_a: wgpu::Texture,
-    bloom_a_view: wgpu::TextureView,
-    bloom_b: wgpu::Texture,
-    bloom_b_view: wgpu::TextureView,
-    streak: wgpu::Texture,
-    streak_view: wgpu::TextureView,
-    bokeh: wgpu::Texture,
-    bokeh_view: wgpu::TextureView,
-    history: wgpu::Texture,
-    history_view: wgpu::TextureView,
     gi: wgpu::Texture,
     gi_view: wgpu::TextureView,
     gi_b: wgpu::Texture,
@@ -120,9 +89,7 @@ pub struct Renderer {
     bgl1: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     scene_pipes: HashMap<PipeKey, wgpu::RenderPipeline>,
-    bright_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
-    bokeh_pipe: wgpu::RenderPipeline,
     ssgi_pipe: wgpu::RenderPipeline,
     final_pipes: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 
@@ -137,7 +104,6 @@ pub struct Renderer {
     globals: Globals,
     texture_cache: HashMap<u64, CachedTexture>,
     white: CachedTexture,
-    history_valid: bool,
     pub frames_drawn: u64,
 }
 
@@ -225,18 +191,6 @@ fn content_hash(t: &TextureData) -> u64 {
     h
 }
 
-fn tex_views<'a>(
-    scene: &'a wgpu::TextureView,
-    bloom: &'a wgpu::TextureView,
-    streak: &'a wgpu::TextureView,
-    bokeh: &'a wgpu::TextureView,
-    depth: &'a wgpu::TextureView,
-    hist: &'a wgpu::TextureView,
-    gi: &'a wgpu::TextureView,
-) -> [&'a wgpu::TextureView; 7] {
-    [scene, bloom, streak, bokeh, depth, hist, gi]
-}
-
 impl Renderer {
     pub fn device_ref(&self) -> &wgpu::Device {
         &self.device
@@ -285,23 +239,23 @@ impl Renderer {
         });
 
         let mut bgl1_entries = Vec::new();
-        for binding in 0..7u32 {
+        for binding in 0..3u32 {
             bgl1_entries.push(wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: if binding == 4 {
+                    sample_type: if binding == 1 {
                         wgpu::TextureSampleType::Depth
                     } else {
                         wgpu::TextureSampleType::Float { filterable: true }
                     },
                     view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: binding == 4,
+                    multisampled: binding == 1,
                 },
                 count: None,
             });
         }
-        for binding in 7..9u32 {
+        for binding in 3..5u32 {
             bgl1_entries.push(wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -374,7 +328,7 @@ impl Renderer {
         });
         let aux_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rogue post aux"),
-            size: 6 * alpha_stride as u64,
+            size: 3 * alpha_stride as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -531,9 +485,7 @@ impl Renderer {
                 cache: None,
             })
         };
-        let bright_pipe = make_post("fs_bright", HDR_FORMAT);
         let blur_pipe = make_post("fs_blur", HDR_FORMAT);
-        let bokeh_pipe = make_post("fs_bokeh", HDR_FORMAT);
         let ssgi_pipe = make_post("fs_ssgi", HDR_FORMAT);
         let mut final_pipes = HashMap::new();
         final_pipes.insert(HDR_FORMAT, make_post("fs_final", HDR_FORMAT));
@@ -576,15 +528,7 @@ impl Renderer {
         let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Build the dummy texture group used for all non-scene texture bindings.
-        let dummy_views = tex_views(
-            &white_view,
-            &dummy_color_view,
-            &dummy_color_view,
-            &dummy_color_view,
-            &dummy_depth_view,
-            &dummy_color_view,
-            &dummy_color_view,
-        );
+        let dummy_views = [&white_view, &dummy_depth_view, &dummy_color_view];
         let white_bg =
             Self::create_tex_bg(&device, &bgl1, &dummy_views, &scene_sampler, &post_sampler);
         let white = CachedTexture {
@@ -600,9 +544,7 @@ impl Renderer {
             bgl1,
             pipeline_layout,
             scene_pipes,
-            bright_pipe,
             blur_pipe,
-            bokeh_pipe,
             ssgi_pipe,
             final_pipes,
             scene_sampler,
@@ -615,7 +557,6 @@ impl Renderer {
             globals,
             texture_cache: HashMap::new(),
             white,
-            history_valid: false,
             frames_drawn: 0,
         };
         r.resize(size);
@@ -625,11 +566,11 @@ impl Renderer {
     fn create_tex_bg(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        views: &[&wgpu::TextureView; 7],
+        views: &[&wgpu::TextureView; 3],
         scene_sampler: &wgpu::Sampler,
         post_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
-        let mut entries = Vec::with_capacity(9);
+        let mut entries = Vec::with_capacity(5);
         for (i, v) in views.iter().enumerate() {
             entries.push(wgpu::BindGroupEntry {
                 binding: i as u32,
@@ -637,11 +578,11 @@ impl Renderer {
             });
         }
         entries.push(wgpu::BindGroupEntry {
-            binding: 7,
+            binding: 3,
             resource: wgpu::BindingResource::Sampler(scene_sampler),
         });
         entries.push(wgpu::BindGroupEntry {
-            binding: 8,
+            binding: 4,
             resource: wgpu::BindingResource::Sampler(post_sampler),
         });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -675,9 +616,7 @@ impl Renderer {
             h,
             HDR_FORMAT,
             1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let (depth, depth_view) = texture(
             &self.device,
@@ -687,53 +626,6 @@ impl Renderer {
             DEPTH_FORMAT,
             SAMPLE_COUNT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let bw = (w + 1) / 2;
-        let bh = (h + 1) / 2;
-        let (bloom_a, bloom_a_view) = texture(
-            &self.device,
-            "bloom a",
-            bw,
-            bh,
-            HDR_FORMAT,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let (bloom_b, bloom_b_view) = texture(
-            &self.device,
-            "bloom b",
-            bw,
-            bh,
-            HDR_FORMAT,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let (streak, streak_view) = texture(
-            &self.device,
-            "streak",
-            bw,
-            bh,
-            HDR_FORMAT,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let (bokeh, bokeh_view) = texture(
-            &self.device,
-            "bokeh",
-            bw,
-            bh,
-            HDR_FORMAT,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let (history, history_view) = texture(
-            &self.device,
-            "history",
-            w,
-            h,
-            HDR_FORMAT,
-            1,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
         let gw = (w + 3) / 4;
         let gh = (h + 3) / 4;
@@ -763,22 +655,11 @@ impl Renderer {
             resolved_view,
             depth,
             depth_view,
-            bloom_a,
-            bloom_a_view,
-            bloom_b,
-            bloom_b_view,
-            streak,
-            streak_view,
-            bokeh,
-            bokeh_view,
-            history,
-            history_view,
             gi,
             gi_view,
             gi_b,
             gi_b_view,
         });
-        self.history_valid = false;
     }
 
     fn write_globals_scene(&mut self, dec: &Decoded) -> Result<(), String> {
@@ -807,41 +688,13 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals.post_buf, 0, bytemuck::bytes_of(post));
         let stride = self.globals.alpha_stride as usize;
-        let mut aux = vec![0u8; 6 * stride];
+        let mut aux = vec![0u8; 3 * stride];
         let put = |aux: &mut Vec<u8>, i: usize, v: [f32; 4]| {
             aux[i * stride..i * stride + 16].copy_from_slice(bytemuck::bytes_of(&v));
         };
-        put(&mut aux, 0, [0.0; 4]);
-        put(
-            &mut aux,
-            1,
-            [post.p2[3] / ((self.size[0] + 1) / 2) as f32, 0.0, 0.0, 0.0],
-        );
-        put(
-            &mut aux,
-            2,
-            [0.0, post.p2[3] / ((self.size[1] + 1) / 2) as f32, 0.0, 0.0],
-        );
-        put(
-            &mut aux,
-            3,
-            [
-                f32::max(4.0, post.p2[3] * 4.0) / ((self.size[0] + 1) / 2) as f32,
-                0.0,
-                0.0,
-                0.0,
-            ],
-        );
-        put(
-            &mut aux,
-            4,
-            [post.p12[2] / ((self.size[0] + 3) / 4) as f32, 0.0, 0.0, 0.0],
-        );
-        put(
-            &mut aux,
-            5,
-            [0.0, post.p12[2] / ((self.size[1] + 3) / 4) as f32, 0.0, 0.0],
-        );
+        let [w, h] = self.size;
+        put(&mut aux, 1, [1.0 / w.div_ceil(4) as f32, 0.0, 0.0, 0.0]);
+        put(&mut aux, 2, [0.0, 1.0 / h.div_ceil(4) as f32, 0.0, 0.0]);
         self.queue.write_buffer(&self.globals.aux_buf, 0, &aux);
     }
 
@@ -889,15 +742,7 @@ impl Renderer {
                         depth_or_array_layers: 1,
                     },
                 );
-                let views = tex_views(
-                    &view,
-                    dummy_color,
-                    dummy_color,
-                    dummy_color,
-                    dummy_depth,
-                    dummy_color,
-                    dummy_color,
-                );
+                let views = [&view, dummy_depth, dummy_color];
                 let bg = Self::create_tex_bg(
                     &self.device,
                     &self.bgl1,
@@ -918,7 +763,7 @@ impl Renderer {
         result
     }
 
-    fn post_bind_group(&self, views: &[&wgpu::TextureView; 7]) -> wgpu::BindGroup {
+    fn post_bind_group(&self, views: &[&wgpu::TextureView; 3]) -> wgpu::BindGroup {
         Self::create_tex_bg(
             &self.device,
             &self.bgl1,
@@ -1017,9 +862,7 @@ impl Renderer {
         }
         self.write_globals_scene(&dec)?;
 
-        let mut post = PostParams::defaults(w, h);
-        post.p4[3] = (self.frames_drawn % 4096) as f32;
-        post.p7[3] = if self.history_valid { 1.0 } else { 0.0 };
+        let post = PostParams::defaults(w, h);
         self.write_post_globals(&post);
 
         let texture_keys = self.upload_scene_textures(scene);
@@ -1102,117 +945,35 @@ impl Renderer {
         let t = self.targets.as_ref().unwrap();
         let d = &self.dummy_color_view;
         let dd = &self.dummy_depth_view;
-        // bright: resolved -> bloomA
-        let bg_bright = self.post_bind_group(&tex_views(&t.resolved_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_a_view,
-            &self.bright_pipe,
-            &bg_bright,
-            0,
-        );
-        // bokeh: bloomA -> bokeh
-        let bg_bokeh = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(&mut encoder, &t.bokeh_view, &self.bokeh_pipe, &bg_bokeh, 0);
-        // bloom blur (H/V x2)
-        let bg = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_b_view,
-            &self.blur_pipe,
-            &bg,
-            1 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_b_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_a_view,
-            &self.blur_pipe,
-            &bg,
-            2 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_b_view,
-            &self.blur_pipe,
-            &bg,
-            1 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_b_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_a_view,
-            &self.blur_pipe,
-            &bg,
-            2 * self.globals.alpha_stride,
-        );
-        // streak (horizontal from bloom into bloomB, then streak)
-        let bg = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_b_view,
-            &self.blur_pipe,
-            &bg,
-            3 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_b_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.streak_view,
-            &self.blur_pipe,
-            &bg,
-            3 * self.globals.alpha_stride,
-        );
-
-        if post.p12[0] > 0.0001 {
-            let bg =
-                self.post_bind_group(&tex_views(&t.resolved_view, d, d, d, &t.depth_view, d, d));
+        if post.depth[2] > 0.0001 {
+            let bg = self.post_bind_group(&[&t.resolved_view, &t.depth_view, d]);
             self.post_pass(&mut encoder, &t.gi_view, &self.ssgi_pipe, &bg, 0);
-            let bg = self.post_bind_group(&tex_views(&t.gi_view, d, d, d, dd, d, d));
+            let bg = self.post_bind_group(&[&t.gi_view, dd, d]);
             self.post_pass(
                 &mut encoder,
                 &t.gi_b_view,
                 &self.blur_pipe,
                 &bg,
-                4 * self.globals.alpha_stride,
+                self.globals.alpha_stride,
             );
-            let bg = self.post_bind_group(&tex_views(&t.gi_b_view, d, d, d, dd, d, d));
+            let bg = self.post_bind_group(&[&t.gi_b_view, dd, d]);
             self.post_pass(
                 &mut encoder,
                 &t.gi_view,
                 &self.blur_pipe,
                 &bg,
-                5 * self.globals.alpha_stride,
+                2 * self.globals.alpha_stride,
             );
         }
         // final
-        let final_bg = self.post_bind_group(&tex_views(
-            &t.resolved_view,
-            &t.bloom_a_view,
-            &t.streak_view,
-            &t.bokeh_view,
-            &t.depth_view,
-            &t.history_view,
-            &t.gi_view,
-        ));
+        let final_bg = self.post_bind_group(&[&t.resolved_view, &t.depth_view, &t.gi_view]);
         let final_pipe = self
             .final_pipes
             .get(&out_format)
             .ok_or_else(|| format!("no final pipeline for {out_format:?}"))?;
         self.post_pass(&mut encoder, out_view, final_pipe, &final_bg, 0);
 
-        encoder.copy_texture_to_texture(
-            t.resolved.as_image_copy(),
-            t.history.as_image_copy(),
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
         self.queue.submit(Some(encoder.finish()));
-        self.history_valid = true;
         self.frames_drawn += 1;
         Ok(())
     }
@@ -1230,7 +991,6 @@ impl Renderer {
             return Err("snapshot size mismatch".into());
         }
         let mut post = PostParams::defaults(self.size[0], self.size[1]);
-        post.p4[3] = (self.frames_drawn % 4096) as f32;
         post.for_snapshot();
         self.write_post_globals(&post);
         let (_snap_tex, snap_view) = self.upload_snapshot_texture(rgba, sw, sh);
@@ -1240,76 +1000,9 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rogue snapshot"),
             });
-        let t = self.targets.as_ref().unwrap();
         let d = &self.dummy_color_view;
         let dd = &self.dummy_depth_view;
-        let bg_bright = self.post_bind_group(&tex_views(&snap_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_a_view,
-            &self.bright_pipe,
-            &bg_bright,
-            0,
-        );
-        let bg_bokeh = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(&mut encoder, &t.bokeh_view, &self.bokeh_pipe, &bg_bokeh, 0);
-        let bg = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_b_view,
-            &self.blur_pipe,
-            &bg,
-            1 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_b_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_a_view,
-            &self.blur_pipe,
-            &bg,
-            2 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_b_view,
-            &self.blur_pipe,
-            &bg,
-            1 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_b_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_a_view,
-            &self.blur_pipe,
-            &bg,
-            2 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_a_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.bloom_b_view,
-            &self.blur_pipe,
-            &bg,
-            3 * self.globals.alpha_stride,
-        );
-        let bg = self.post_bind_group(&tex_views(&t.bloom_b_view, d, d, d, dd, d, d));
-        self.post_pass(
-            &mut encoder,
-            &t.streak_view,
-            &self.blur_pipe,
-            &bg,
-            3 * self.globals.alpha_stride,
-        );
-        let final_bg = self.post_bind_group(&tex_views(
-            &snap_view,
-            &t.bloom_a_view,
-            &t.streak_view,
-            &t.bokeh_view,
-            dd,
-            d,
-            d,
-        ));
+        let final_bg = self.post_bind_group(&[&snap_view, dd, d]);
         let final_pipe = self
             .final_pipes
             .get(&out_format)
