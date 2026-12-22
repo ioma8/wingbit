@@ -534,8 +534,9 @@ impl ApplicationHandler for App {
         let gx = (self.cursor_game.0 as f64 + delta.0 * sx)
             .round()
             .clamp(0.0, self.source_size.0.saturating_sub(1) as f64) as i32;
-        // AppKit's deltaY is positive upward; the game's Y axis points down.
-        let gy = (self.cursor_game.1 as f64 - delta.1 * sy)
+        // AppKit's mouse deltaY is already positive downward, matching the
+        // game's Y axis.
+        let gy = (self.cursor_game.1 as f64 + delta.1 * sy)
             .round()
             .clamp(0.0, self.source_size.1.saturating_sub(1) as f64) as i32;
         self.set_pointer_game(gx, gy);
