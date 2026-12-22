@@ -243,7 +243,8 @@ static ViewportClear2_3_fn real3_ViewportClear2;
 #define WINE_MAX_TEXTURES 4096
 
 typedef struct WineTex {
-    void *ptr;
+    IDirect3DTexture2 *ptr;
+    unsigned long last_use;
     uint32_t w, h;
     uint8_t *pixels;   /* BGRA8, w*h*4 */
     int ok;
@@ -331,10 +332,14 @@ static void cap_vertex(unsigned slot, const float *xy, const uint32_t *diff,
 }
 
 static int scene_frame_tex(int gid) {
-    if (gid <= 0) return 0;
-    if (gid >= WINE_MAX_TEXTURES) return 0;
+    if (gid == 0) return 0;
+    if (gid < 0 || gid >= g_wtex_n) {
+        g_scene_overflow = 1; /* never substitute white for an exhausted cache */
+        return 0;
+    }
+    g_wtex[gid].last_use = g_frames;
     if (g_frame_tex_local[gid] >= 0) return g_frame_tex_local[gid];
-    if (g_frame_ntex >= WINE_MAX_TEXTURES) return 0;
+    if (g_frame_ntex >= WINE_MAX_TEXTURES) { g_scene_overflow = 1; return 0; }
     int idx = g_frame_ntex++;
     g_frame_tex_global[idx] = gid;
     g_frame_tex_local[gid] = idx;
@@ -406,13 +411,64 @@ static int tex_get_bgra(IDirect3DTexture2 *t, WineTex *r) {
     return okfmt;
 }
 
+static void wtex_release(int i) {
+    WineTex old = g_wtex[i];
+    g_wtex[i] = (WineTex){0};
+    free(old.pixels);
+    IDirect3DTexture2_Release(old.ptr);
+}
+
+/* Only compact between frames, before rebuilding both texture index maps.
+   Keep the bound texture even if the game never calls SetTexture again. */
+static void wtex_prune(void) {
+    int next = 1;
+    for (int i = 1; i < g_wtex_n; ++i) {
+        if (i != g_cur_wtex && g_frames - g_wtex[i].last_use >= 120) {
+            wtex_release(i);
+            continue;
+        }
+        if (next != i) {
+            g_wtex[next] = g_wtex[i];
+            g_wtex[i] = (WineTex){0};
+        }
+        if (i == g_cur_wtex) g_cur_wtex = next;
+        ++next;
+    }
+    if (next < g_wtex_n)
+        log_line("WINE_TEX prune frame=%lu released=%d live=%d", g_frames, g_wtex_n-next, next-1);
+    g_wtex_n = next;
+}
+
 static int wtex_get(IDirect3DTexture2 *t) {
     if (!t) return 0;
-    for (int i = 1; i < g_wtex_n; i++) if (g_wtex[i].ptr == t) return i;
-    if (g_wtex_n >= WINE_MAX_TEXTURES) return 0;
-    int i = g_wtex_n++;
+    for (int i = 1; i < g_wtex_n; ++i) {
+        if (g_wtex[i].ptr == t) {
+            g_wtex[i].last_use = g_frames;
+            return i;
+        }
+    }
+
+    int i = g_wtex_n;
+    if (i < WINE_MAX_TEXTURES) {
+        ++g_wtex_n;
+    } else {
+        /* A scene change can fill the cache before the next prune. Never
+           evict pixels referenced by commands awaiting serialization. */
+        i = 0;
+        for (int j = 1; j < g_wtex_n; ++j) {
+            if (g_in_frame && g_frame_tex_local[j] >= 0) continue;
+            if (!i || g_frames - g_wtex[j].last_use > g_frames - g_wtex[i].last_use)
+                i = j;
+        }
+        if (!i) {
+            log_line("WINE_TEX frame=%lu all slots pinned", g_frames);
+            return -1;
+        }
+        wtex_release(i);
+    }
     g_wtex[i].ptr = t;
-    IDirect3DTexture2_AddRef(t); /* keep the pointer identity stable */
+    g_wtex[i].last_use = g_frames;
+    IDirect3DTexture2_AddRef(t);
     int ok = tex_get_bgra(t, &g_wtex[i]);
     log_line("WINE_TEX %d ptr=%p %ux%u ok=%d bytes=%u", i, t, g_wtex[i].w, g_wtex[i].h, ok,
              g_wtex[i].w * g_wtex[i].h * 4);
@@ -430,6 +486,7 @@ static void cap_init(void) {
 
 static int cap_begin(void) {
     cap_init();
+    if (g_frames % 120 == 0) wtex_prune();
     g_in_frame = 1;
     g_scmd_len = 0;
     g_scene_overflow = 0;

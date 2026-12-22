@@ -36,3 +36,13 @@ Each pair uses the same scene stream at 1280 × 960. The revised renderer remove
 The image pairs use identical captured geometry and camera positions. At 1280 × 960 the renderer shades a 2560 × 1920 image with 4× MSAA before resolving to the output. Windows above 1,228,800 pixels stay at native drawable resolution with 4× MSAA to limit memory use. A loop alternating three captured mission frames reached 60 fps after warm-up on the M5 Pro. The live level selection screen also ran at about 60 fps.
 
 The game supplies projected vertices. Wingbit assumes a 60-degree vertical field of view to estimate view-space normals, smooths shared corners and uses depth state to distinguish landscape and object passes. Lighting and reflections are approximations. Screen-space shadows can only use visible geometry. The original meshes and textures still determine the silhouettes and available detail. Small textures use a cached 2× cubic enlargement and a mip chain with 8× anisotropic filtering.
+
+## Texture lifetime regression
+
+The original Wine proxy kept every texture alive indefinitely. After slot 4,095 was assigned, new texture bindings became slot zero, which means an untextured draw. This produced solid rectangles in place of the transparent HUD and blank terrain.
+
+The proxy now frees unused pixel buffers and COM references at frame boundaries, preserves the current binding, and reuses the oldest unpinned slot under pressure. If an individual frame needs more simultaneous textures than the table can hold, the proxy skips that frame instead of substituting white textures.
+
+Run `./wine-hook/test.sh` with MinGW-w64 and Wine. The test uses 12,287 distinct one-pixel textures and checks pixel identity, pinned entries, full-frame overflow, compaction and COM reference balance.
+
+In a live Wine run after 4,370 captures, the highest slot used was 476. Frame 4,680 still carried 49 textures with zero overflow or bad draws.
