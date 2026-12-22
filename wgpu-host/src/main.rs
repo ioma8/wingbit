@@ -140,12 +140,24 @@ fn map_axis(pos: f64, surface: u32, source: u32) -> i32 {
     (pos * source as f64 / surface.max(1) as f64).clamp(0.0, source.saturating_sub(1) as f64) as i32
 }
 
+fn map_pointer_x(pos: f64, surface: u32, source: u32) -> i32 {
+    let inset = (source / 10).max(1) as i32;
+    map_axis(pos, surface, source).clamp(inset, (source as i32 - 1 - inset).max(inset))
+}
+
 #[test]
 fn pointer_scales_and_clamps() {
     assert_eq!(map_axis(1130., 1280, 640), 565);
     assert_eq!(map_axis(220., 960, 480), 110);
     assert_eq!(map_axis(-1., 800, 1024), 0);
     assert_eq!(map_axis(800., 800, 1024), 1023);
+}
+
+#[test]
+fn pointer_x_stays_inside_game_cursor_range() {
+    assert_eq!(map_pointer_x(-1., 1280, 640), 64);
+    assert_eq!(map_pointer_x(1130., 1280, 640), 565);
+    assert_eq!(map_pointer_x(1279., 1280, 640), 575);
 }
 
 impl App {
@@ -423,7 +435,12 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let mapped = self.state.as_ref().map(|ws| {
                     (
-                        map_axis(position.x, ws.config.width, self.source_size.0),
+                        // Rogue's hand and Racer's pointer clamp to their own
+                        // horizontal sprite bounds. If we send a target past
+                        // that clamp the game stops there while our delta
+                        // anchor moves on, leaving a persistent x offset.
+                        // Keep the requested x inside the reachable range.
+                        map_pointer_x(position.x, ws.config.width, self.source_size.0),
                         map_axis(position.y, ws.config.height, self.source_size.1),
                     )
                 });
