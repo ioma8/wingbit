@@ -997,11 +997,15 @@ static void snap_capture_once(void) {
                         int ok = fwrite(magic, 1, 8, f) == 8 && fwrite(&ww, 4, 1, f) == 1 &&
                                  fwrite(&hh, 4, 1, f) == 1 && fwrite(g_snap_buf, 1, nb, f) == nb;
                         if (fclose(f) != 0) ok = 0;
-                        if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                        if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
                             g_snap_writes++;
                             if (g_snap_writes == 1 || (g_snap_writes % 50) == 0)
                                 log_line("SNAP wrote #%lu %ux%u bytes=%zu", g_snap_writes, w, h, nb);
-                            free(g_snap_last); g_snap_last = (uint8_t *)malloc(nb); g_snap_lastsz = g_snap_last ? nb : 0;
+                            if (g_snap_lastsz != nb) {
+                                free(g_snap_last);
+                                g_snap_last = (uint8_t *)malloc(nb);
+                                g_snap_lastsz = g_snap_last ? nb : 0;
+                            }
                             if (g_snap_last) memcpy(g_snap_last, g_snap_buf, nb);
                         } else {
                             DeleteFileA(tmp);
@@ -1419,7 +1423,8 @@ __declspec(dllexport) HRESULT WINAPI DirectDrawCreateEx(GUID *guid, void **out, 
 }
 
 __declspec(dllexport) HRESULT WINAPI DirectDrawEnumerateExA(LPDDENUMCALLBACKEXA cb, LPVOID ctx, DWORD flags) {
-    if (!getenv("ROGURE_WINE_SCENE_SHM") && !getenv("ROGURE_WINE_SCENE_OUT")) {
+    if (!getenv("ROGURE_WINE_SCENE_SHM") && !getenv("ROGURE_WINE_SCENE_OUT")
+        && !getenv("ROGURE_WINE_SNAP_OUT")) {
         if (load_real() || !g_real_ddraw_enum_ex_a) return E_FAIL;
         return g_real_ddraw_enum_ex_a(cb, ctx, flags);
     }
@@ -1432,7 +1437,8 @@ __declspec(dllexport) HRESULT WINAPI DirectDrawEnumerateExA(LPDDENUMCALLBACKEXA 
 }
 
 __declspec(dllexport) HRESULT WINAPI DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx) {
-    if (!getenv("ROGURE_WINE_SCENE_SHM") && !getenv("ROGURE_WINE_SCENE_OUT")) {
+    if (!getenv("ROGURE_WINE_SCENE_SHM") && !getenv("ROGURE_WINE_SCENE_OUT")
+        && !getenv("ROGURE_WINE_SNAP_OUT")) {
         if (load_real() || !g_real_ddraw_enum_a) return E_FAIL;
         return g_real_ddraw_enum_a(cb, ctx);
     }

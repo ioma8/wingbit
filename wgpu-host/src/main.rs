@@ -544,9 +544,13 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll();
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(4),
-        ));
+        // Snapshot streams arrive on a file timer with no winit event to wake
+        // the loop. Poll immediately (presentation is still vsync-limited) so
+        // a 25 fps menu stream is not quantized down to a 20 Hz wakeup rate.
+        event_loop.set_control_flow(ControlFlow::Poll);
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
     }
 }
 

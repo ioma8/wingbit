@@ -70,6 +70,14 @@ struct CachedTexture {
     _texture: wgpu::Texture,
 }
 
+struct SnapshotCache {
+    w: u32,
+    h: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 struct Globals {
     post_buf: wgpu::Buffer,
     alpha_buf: wgpu::Buffer,
@@ -103,6 +111,7 @@ pub struct Renderer {
     targets: Option<Targets>,
     globals: Globals,
     texture_cache: HashMap<u64, CachedTexture>,
+    snapshot_cache: Option<SnapshotCache>,
     white: CachedTexture,
     pub frames_drawn: u64,
 }
@@ -557,6 +566,7 @@ impl Renderer {
             targets: None,
             globals,
             texture_cache: HashMap::new(),
+            snapshot_cache: None,
             white,
             frames_drawn: 0,
         };
@@ -791,43 +801,6 @@ impl Renderer {
         rp.draw(0..3, 0..1);
     }
 
-    fn upload_snapshot_texture(
-        &self,
-        rgba: &[u8],
-        w: u32,
-        h: u32,
-    ) -> (wgpu::Texture, wgpu::TextureView) {
-        let (t, v) = texture(
-            &self.device,
-            "snapshot",
-            w,
-            h,
-            wgpu::TextureFormat::Rgba8Unorm,
-            1,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        );
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &t,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        (t, v)
-    }
-
     /// Render a decoded 3D scene to `out_view`. `out_format` must be a format
     /// with a final pipeline (Rgba8Unorm or Bgra8Unorm in practice).
     pub fn render_scene(
@@ -979,7 +952,49 @@ impl Renderer {
         let mut post = PostParams::defaults(self.size[0], self.size[1]);
         post.for_snapshot();
         self.write_post_globals(&post);
-        let (_snap_tex, snap_view) = self.upload_snapshot_texture(rgba, sw, sh);
+        let valid_size = self
+            .snapshot_cache
+            .as_ref()
+            .is_some_and(|c| c.w == sw && c.h == sh);
+        if !valid_size {
+            let (t, v) = texture(
+                &self.device,
+                "snapshot",
+                sw,
+                sh,
+                wgpu::TextureFormat::Rgba8Unorm,
+                1,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            );
+            let bg = self.post_bind_group(&[&v, &self.dummy_depth_view, &self.dummy_color_view]);
+            self.snapshot_cache = Some(SnapshotCache {
+                w: sw,
+                h: sh,
+                texture: t,
+                view: v,
+                bind_group: bg,
+            });
+        }
+        let cache = self.snapshot_cache.as_ref().unwrap();
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &cache.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+        );
 
         let mut encoder = self
             .device
@@ -988,7 +1003,7 @@ impl Renderer {
             });
         let d = &self.dummy_color_view;
         let dd = &self.dummy_depth_view;
-        let final_bg = self.post_bind_group(&[&snap_view, dd, d]);
+        let final_bg = &cache.bind_group;
         let final_pipe = self
             .final_pipes
             .get(&out_format)

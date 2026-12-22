@@ -24,6 +24,7 @@
 static HMODULE g_di;
 static HRESULT (WINAPI *g_createA)(HINSTANCE, DWORD, LPDIRECTINPUTA *, LPUNKNOWN);
 static HRESULT (WINAPI *g_createW)(HINSTANCE, DWORD, LPDIRECTINPUTW *, LPUNKNOWN);
+static HRESULT (WINAPI *g_createEx)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN);
 static HANDLE g_in_thread, g_in_file, g_in_map;
 static uint8_t *g_in;
 static LONG g_in_started;
@@ -272,6 +273,7 @@ static int load_real(void) {
     if (!g_di) { ilog("LoadLibrary dinput_w failed %lu", GetLastError()); return -1; }
     g_createA = (void *)GetProcAddress(g_di, "DirectInputCreateA");
     g_createW = (void *)GetProcAddress(g_di, "DirectInputCreateW");
+    g_createEx = (void *)GetProcAddress(g_di, "DirectInputCreateEx");
     if (!g_createA) { ilog("No DirectInputCreateA"); return -1; }
     ilog("real dinput loaded %p createA=%p", g_di, g_createA);
     return 0;
@@ -306,5 +308,19 @@ HRESULT WINAPI DirectInputCreateW(HINSTANCE hinst, DWORD version, LPDIRECTINPUTW
     if (load_real() < 0) return E_FAIL;
     HRESULT hr = g_createW(hinst, version, out, outer);
     ilog("DirectInputCreateW hr=%08lx", hr);
+    return hr;
+}
+
+HRESULT WINAPI DirectInputCreateEx(HINSTANCE hinst, DWORD version, REFIID riid, LPVOID *out, LPUNKNOWN outer) {
+    if (load_real() < 0 || !g_createEx) return E_FAIL;
+    HRESULT hr = g_createEx(hinst, version, riid, out, outer);
+    ilog("DirectInputCreateEx version=%lx riid=%p hr=%08lx out=%p",
+         version, (void *)riid, hr, out ? *out : 0);
+    if (SUCCEEDED(hr) && out && *out) {
+        vtab_t *t = vt_add(*out);
+        vt_hook(t, 3, (void *)di_CreateDevice);
+        ilog("hooked DirectInput CreateDevice vtbl=%p", (void *)t->vt);
+        input_start();
+    }
     return hr;
 }
