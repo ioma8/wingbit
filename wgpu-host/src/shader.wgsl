@@ -125,8 +125,8 @@ fn fs_ssgi(frag: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_final(frag: VOut) -> @location(0) vec4<f32> {
     let uv = frag.uvrhw.xy;
-    let pix = vec2<u32>(frag.pos.xy);
     let dims = textureDimensions(depth_tex);
+    let pix = vec2<u32>(uv * vec2<f32>(dims));
     let base = textureSample(scene_tex, post_sampler, uv).rgb;
     // A snapshot is already a finished display image, including UI.
     if (post.depth.x == 0.0) { return vec4<f32>(base, 1.0); }

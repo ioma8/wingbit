@@ -30,6 +30,8 @@ Each pair uses the same scene stream at 1280 × 960. The revised renderer remove
 
 At 1280 × 960 the renderer shades a 2560 × 1920 image with 4× MSAA before resolving to the output. Windows above 1,228,800 pixels stay at native drawable resolution with 4× MSAA to limit memory use. A loop alternating three captured mission frames reached 60 fps after warm-up on the M5 Pro. The live level selection screen also ran at about 60 fps.
 
+The final pass addresses the depth texture in the supersampled target's pixel space, derived from the screen UV and the depth texture dimensions. Using window pixel coordinates directly sampled the wrong quadrant and produced boxy ambient-occlusion patches and banded haze at the horizon.
+
 The game supplies projected vertices but no surface normals. A temporary normal-reconstruction pass was removed after visual validation: reconstructed per-face normals, even after shared-corner averaging, exposed the original desert triangulation as visible bands and made the X-wing look faceted. The left image below is the restored, texture-led grade; the right image is the rejected relighting and is not active.
 
 | Scene | Restored grade | Rejected relighting |
