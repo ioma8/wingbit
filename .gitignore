@@ -1,0 +1,8 @@
+target/
+*.dll
+*.exe
+*.log
+*.shm
+*.raw
+*.bin
+.DS_Store
