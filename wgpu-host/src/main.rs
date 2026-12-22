@@ -18,10 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 use memmap2::MmapMut;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowId, WindowLevel};
+use winit::window::{CursorGrabMode, Window, WindowId, WindowLevel};
 
 const SHM_SIZE: usize = 64 * 1024 * 1024;
 const SHM_SEQ: usize = 8;
@@ -120,6 +120,10 @@ struct App {
     snap_path: PathBuf,
     input: input::InputQueue,
     cursor_game: (i32, i32),
+    window: Option<Arc<Window>>,
+    pointer_inside: bool,
+    pointer_captured: bool,
+    window_focused: bool,
     source_size: (u32, u32),
     held_keys: [bool; 256],
     held_buttons: [bool; 8],
@@ -140,24 +144,12 @@ fn map_axis(pos: f64, surface: u32, source: u32) -> i32 {
     (pos * source as f64 / surface.max(1) as f64).clamp(0.0, source.saturating_sub(1) as f64) as i32
 }
 
-fn map_pointer_x(pos: f64, surface: u32, source: u32) -> i32 {
-    let inset = (source / 10).max(1) as i32;
-    map_axis(pos, surface, source).clamp(inset, (source as i32 - 1 - inset).max(inset))
-}
-
 #[test]
 fn pointer_scales_and_clamps() {
     assert_eq!(map_axis(1130., 1280, 640), 565);
     assert_eq!(map_axis(220., 960, 480), 110);
     assert_eq!(map_axis(-1., 800, 1024), 0);
     assert_eq!(map_axis(800., 800, 1024), 1023);
-}
-
-#[test]
-fn pointer_x_stays_inside_game_cursor_range() {
-    assert_eq!(map_pointer_x(-1., 1280, 640), 64);
-    assert_eq!(map_pointer_x(1130., 1280, 640), 565);
-    assert_eq!(map_pointer_x(1279., 1280, 640), 575);
 }
 
 impl App {
@@ -322,6 +314,7 @@ impl ApplicationHandler for App {
         #[cfg(target_os = "macos")]
         macos_level::over_wine(&window);
         window.focus_window();
+        self.window = Some(window.clone());
 
         let surface = match self.instance.create_surface(window.clone()) {
             Ok(s) => s,
@@ -394,7 +387,17 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
+            WindowEvent::Focused(true) => {
+                self.pointer_inside = true;
+                self.window_focused = true;
+            }
             WindowEvent::Focused(false) => {
+                self.pointer_captured = false;
+                self.window_focused = false;
+                if let Some(window) = self.window.as_ref() {
+                    let _ = window.set_cursor_grab(CursorGrabMode::None);
+                    window.set_cursor_visible(true);
+                }
                 for (i, down) in self.held_keys.iter_mut().enumerate() {
                     if std::mem::take(down) {
                         self.input.push(input::InputEvent {
@@ -432,26 +435,22 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::CursorEntered { .. } => {
+                self.pointer_inside = true;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer_inside = false;
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                let mapped = self.state.as_ref().map(|ws| {
-                    (
-                        // Rogue's hand and Racer's pointer clamp to their own
-                        // horizontal sprite bounds. If we send a target past
-                        // that clamp the game stops there while our delta
-                        // anchor moves on, leaving a persistent x offset.
-                        // Keep the requested x inside the reachable range.
-                        map_pointer_x(position.x, ws.config.width, self.source_size.0),
-                        map_axis(position.y, ws.config.height, self.source_size.1),
-                    )
-                });
-                if let Some((gx, gy)) = mapped {
-                    self.cursor_game = (gx, gy);
-                    self.input.push(input::InputEvent {
-                        kind: input::KIND_MOUSE_MOVE,
-                        x: gx,
-                        y: gy,
-                        ..Default::default()
-                    });
+                if self.pointer_inside && !self.pointer_captured {
+                    self.set_pointer_position(position.x, position.y);
+                    if self.window_focused
+                        && let Some(window) = self.window.as_ref()
+                        && window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+                    {
+                        window.set_cursor_visible(false);
+                        self.pointer_captured = true;
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -514,11 +513,63 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if !self.pointer_captured {
+            return;
+        }
+        let DeviceEvent::MouseMotion { delta } = event else {
+            return;
+        };
+        let (Some(window), Some(ws)) = (self.window.as_ref(), self.state.as_ref()) else {
+            return;
+        };
+        let scale = window.scale_factor();
+        let sx = self.source_size.0 as f64 / (ws.config.width as f64 / scale);
+        let sy = self.source_size.1 as f64 / (ws.config.height as f64 / scale);
+        let gx = (self.cursor_game.0 as f64 + delta.0 * sx)
+            .round()
+            .clamp(0.0, self.source_size.0.saturating_sub(1) as f64) as i32;
+        // AppKit's deltaY is positive upward; the game's Y axis points down.
+        let gy = (self.cursor_game.1 as f64 - delta.1 * sy)
+            .round()
+            .clamp(0.0, self.source_size.1.saturating_sub(1) as f64) as i32;
+        self.set_pointer_game(gx, gy);
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll();
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(4),
         ));
+    }
+}
+
+impl App {
+    fn set_pointer_game(&mut self, gx: i32, gy: i32) {
+        self.cursor_game = (gx, gy);
+        self.input.push(input::InputEvent {
+            kind: input::KIND_MOUSE_MOVE,
+            x: gx,
+            y: gy,
+            ..Default::default()
+        });
+    }
+
+    fn set_pointer_position(&mut self, x: f64, y: f64) {
+        let mapped = self.state.as_ref().map(|ws| {
+            (
+                map_axis(x, ws.config.width, self.source_size.0),
+                map_axis(y, ws.config.height, self.source_size.1),
+            )
+        });
+        if let Some((gx, gy)) = mapped {
+            self.set_pointer_game(gx, gy);
+        }
     }
 }
 
@@ -703,6 +754,10 @@ fn main() {
         snap_path: snap,
         input,
         cursor_game: (0, 0),
+        window: None,
+        pointer_inside: true,
+        pointer_captured: false,
+        window_focused: false,
         source_size: (640, 480),
         held_keys: [false; 256],
         held_buttons: [false; 8],
