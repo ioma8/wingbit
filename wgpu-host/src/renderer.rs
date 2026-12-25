@@ -113,7 +113,7 @@ pub struct Renderer {
     globals: Globals,
     pack: crate::pack::Pack,
     stage: u8,
-    texture_cache: HashMap<u64, CachedTexture>,
+    texture_cache: HashMap<(u64, bool), CachedTexture>,
     snapshot_cache: Option<SnapshotCache>,
     white: CachedTexture,
     pub frames_drawn: u64,
@@ -160,10 +160,12 @@ fn texture(
 
 fn map_compare(zf: u8) -> wgpu::CompareFunction {
     match zf {
+        0 => wgpu::CompareFunction::Never,
         1 => wgpu::CompareFunction::Less,
         2 => wgpu::CompareFunction::Equal,
         3 => wgpu::CompareFunction::LessEqual,
         4 => wgpu::CompareFunction::Greater,
+        5 => wgpu::CompareFunction::NotEqual,
         6 => wgpu::CompareFunction::GreaterEqual,
         _ => wgpu::CompareFunction::Always,
     }
@@ -712,11 +714,48 @@ impl Renderer {
                     }
                 }
             }
+            let mut umin = f32::INFINITY;
+            let mut vmin = f32::INFINITY;
+            let mut umax = f32::NEG_INFINITY;
+            let mut vmax = f32::NEG_INFINITY;
+            for v in vertices {
+                let r = v.uvrhw[2];
+                if r > 0.0 {
+                    let u = v.uvrhw[0] / r;
+                    let vv = v.uvrhw[1] / r;
+                    umin = umin.min(u);
+                    vmin = vmin.min(vv);
+                    umax = umax.max(u);
+                    vmax = vmax.max(vv);
+                }
+            }
+            let flat =
+                kind == 0.0 && !vertices.is_empty() && vertices.iter().all(|v| v.uvrhw[2] > 0.0);
+            let offset_tile = flat
+                && d.state.zwrite == 0
+                && vertices.len() == 6
+                && (0.001..=0.02).contains(&umin)
+                && (0.001..=0.02).contains(&vmin)
+                && (0.98..=1.02).contains(&(umax - umin))
+                && (0.98..=1.02).contains(&(vmax - vmin));
+            let clamp_tile = flat && umin >= -0.02 && vmin >= -0.02 && umax <= 1.02 && vmax <= 1.02;
+            let packed_offset = ((umin.clamp(0.0, 1.0) * 65535.0).round() as u32)
+                | (((vmin.clamp(0.0, 1.0) * 65535.0).round() as u32) << 16);
             let ap: [f32; 4] = [
                 d.state.alphafunc as f32,
                 d.state.alpharef as f32 / 255.0,
-                kind,
-                self.stage as f32,
+                if offset_tile {
+                    4.0
+                } else if clamp_tile {
+                    3.0
+                } else {
+                    kind
+                },
+                if offset_tile {
+                    f32::from_bits(packed_offset)
+                } else {
+                    self.stage as f32
+                },
             ];
             alpha[i * stride..i * stride + 16].copy_from_slice(bytemuck::bytes_of(&ap));
         }
@@ -743,43 +782,63 @@ impl Renderer {
 
     /// Returns the index of a cached texture bind-group, if the texture index
     /// exists and has non-zero size. All GPU uploads for the frame happen here.
-    fn upload_scene_textures(&mut self, scene: &Scene) -> Vec<Option<u64>> {
-        // Large PNG overrides can consume the cache budget long before 800 slots.
-        // Keep the current frame resident even if it alone exceeds the budget.
-        let mut result = Vec::with_capacity(scene.textures.len());
-        let dummy_color = &self.dummy_color_view;
-        let dummy_depth = &self.dummy_depth_view;
-        for t in &scene.textures {
-            if t.w == 0 || t.h == 0 || t.pixels.len() != (t.w as usize) * (t.h as usize) * 4 {
-                result.push(None);
+    fn upload_scene_textures(
+        &mut self,
+        scene: &Scene,
+        dec: &Decoded,
+    ) -> Vec<[Option<(u64, bool)>; 2]> {
+        let mut needed = vec![[false; 2]; scene.textures.len()];
+        for draw in &dec.draws {
+            if let Some(flags) = usize::try_from(draw.texture)
+                .ok()
+                .and_then(|i| needed.get_mut(i))
+            {
+                let vertices =
+                    &dec.vertices[draw.first as usize..(draw.first + draw.count) as usize];
+                flags[usize::from(clamped_flat_draw(
+                    vertices,
+                    draw.state.zwrite != 0,
+                    draw.state.blend != 0,
+                ))] = true;
+            }
+        }
+        let mut result = vec![[None; 2]; scene.textures.len()];
+        for (i, t) in scene.textures.iter().enumerate() {
+            if t.w == 0 || t.h == 0 || t.pixels.len() != t.w as usize * t.h as usize * 4 {
                 continue;
             }
-            let key = content_hash(t);
-            if !self.texture_cache.contains_key(&key) {
-                let enhanced = self.pack.resolve(key, t);
-                let (tex, view) = crate::filter::upload(
-                    &self.device,
-                    &self.queue,
-                    enhanced.as_ref().unwrap_or(t),
-                    enhanced.is_some(),
-                );
-                let views = [&view, dummy_depth, dummy_color];
-                let bg = Self::create_tex_bg(
-                    &self.device,
-                    &self.bgl1,
-                    &views,
-                    &self.scene_sampler,
-                    &self.post_sampler,
-                );
-                self.texture_cache.insert(
-                    key,
-                    CachedTexture {
-                        bind_group: bg,
-                        texture: tex,
-                    },
-                );
+            let hash = content_hash(t);
+            for clamp in [false, true] {
+                if !needed[i][usize::from(clamp)] {
+                    continue;
+                }
+                let key = (hash, clamp);
+                if !self.texture_cache.contains_key(&key) {
+                    let enhanced = self.pack.resolve(hash, t);
+                    let (tex, view) = crate::filter::upload(
+                        &self.device,
+                        &self.queue,
+                        enhanced.as_ref().unwrap_or(t),
+                        enhanced.is_some(),
+                        clamp,
+                    );
+                    let bg = Self::create_tex_bg(
+                        &self.device,
+                        &self.bgl1,
+                        &[&view, &self.dummy_depth_view, &self.dummy_color_view],
+                        &self.scene_sampler,
+                        &self.post_sampler,
+                    );
+                    self.texture_cache.insert(
+                        key,
+                        CachedTexture {
+                            bind_group: bg,
+                            texture: tex,
+                        },
+                    );
+                }
+                result[i][usize::from(clamp)] = Some(key);
             }
-            result.push(Some(key));
         }
         let texels: u64 = self
             .texture_cache
@@ -787,7 +846,10 @@ impl Renderer {
             .map(|t| u64::from(t.texture.width()) * u64::from(t.texture.height()))
             .sum();
         if self.texture_cache.len() > 800 || texels > 96 * 1024 * 1024 {
-            let active: std::collections::HashSet<_> = result.iter().flatten().copied().collect();
+            let active: std::collections::HashSet<_> = result
+                .iter()
+                .flat_map(|x| x.iter().flatten().copied())
+                .collect();
             self.texture_cache.retain(|key, _| active.contains(key));
         }
         result
@@ -860,7 +922,7 @@ impl Renderer {
         post.options = options;
         self.write_post_globals(&post);
 
-        let texture_keys = self.upload_scene_textures(scene);
+        let texture_keys = self.upload_scene_textures(scene, &dec);
         let vb = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -928,7 +990,16 @@ impl Renderer {
                     .ok_or_else(|| format!("missing scene pipeline {key:?}"))?;
                 rp.set_pipeline(pipe);
                 rp.set_bind_group(0, Some(&self.globals.bind_group), &[di as u32 * stride, 0]);
-                let bg = match texture_keys.get(d.texture.max(0) as usize).and_then(|x| *x) {
+                let bg = match usize::try_from(d.texture)
+                    .ok()
+                    .and_then(|index| texture_keys.get(index))
+                    .and_then(|keys| {
+                        keys[usize::from(clamped_flat_draw(
+                            &dec.vertices[d.first as usize..(d.first + d.count) as usize],
+                            d.state.zwrite != 0,
+                            d.state.blend != 0,
+                        ))]
+                    }) {
                     Some(k) => &self.texture_cache.get(&k).unwrap().bind_group,
                     None => &self.white.bind_group,
                 };
@@ -1048,6 +1119,17 @@ impl Renderer {
     }
 }
 
+fn clamped_flat_draw(vertices: &[GpuVertex], writes_depth: bool, blended: bool) -> bool {
+    draw_kind(vertices, writes_depth, blended) == 0.0
+        && !vertices.is_empty()
+        && vertices.iter().all(|v| {
+            let r = v.uvrhw[2];
+            r > 0.0
+                && (-0.02..=1.02).contains(&(v.uvrhw[0] / r))
+                && (-0.02..=1.02).contains(&(v.uvrhw[1] / r))
+        })
+}
+
 // Normalize reciprocal W across games without assuming a hardware Z convention.
 fn scene_options(stage: f32, far: f32, near: f32, clear: [f32; 4]) -> [f32; 4] {
     if !far.is_finite() || near <= 2.0 * far {
@@ -1095,4 +1177,24 @@ fn separate_overlays_surfaces_and_translucent_effects() {
     v[1].clip[2] = 0.97;
     assert_eq!(draw_kind(&v, true, true), 1.);
     assert_eq!(draw_kind(&v, false, true), 2.);
+}
+
+#[test]
+fn depth_compare_modes_match_captured_values() {
+    use wgpu::CompareFunction::*;
+    for (mode, expected) in [
+        Never,
+        Less,
+        Equal,
+        LessEqual,
+        Greater,
+        NotEqual,
+        GreaterEqual,
+        Always,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(map_compare(mode as u8), expected);
+    }
 }

@@ -6,6 +6,22 @@ Run a classic Wine game in a Rust window. Wingbit replays Direct3D 3 scenes thro
 
 ![Rust host displaying live flight](validation/screenshots/wgpu_flight.jpg)
 
+## Rendering comparisons
+
+The [interactive comparison](validation/comparison.html) includes every saved scene capture. Drag the divider to compare stage 0 with the current cinematic renderer. The stills below show the original on the left and the enhanced result on the right.
+
+**Rogue Squadron — desert flight**
+
+![Desert flight, original on the left and enhanced on the right](validation/screenshots/comparison-desert.jpg)
+
+**Rogue Squadron — canyon**
+
+![Canyon scene, original on the left and enhanced on the right](validation/screenshots/comparison-45.jpg)
+
+**Racer — course**
+
+![Racer course, original on the left and enhanced on the right](validation/screenshots/comparison-race2.jpg)
+
 ## Play
 
 You need your own installed copy of the game, plain Homebrew Wine with a WoW64 prefix, a current Rust toolchain, and MinGW-w64 with i686 support. Run from the repository root with the game closed.

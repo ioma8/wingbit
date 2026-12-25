@@ -42,20 +42,27 @@ fn vs_scene(v: VIn) -> VOut {
 @fragment
 fn fs_scene(frag: VOut) -> @location(0) vec4<f32> {
     let uv = frag.uvrhw.xy / max(frag.uvrhw.z, 1e-8);
-    let base = textureSample(scene_tex, scene_sampler, uv);
+    var base = textureSample(scene_tex, scene_sampler, uv);
+    if (ap.z == 3.0) {
+        base = textureSample(scene_tex, post_sampler, uv);
+    } else if (ap.z == 4.0) {
+        let offsets = bitcast<u32>(ap.w);
+        let correction = vec2<f32>(f32(offsets & 65535u), f32(offsets >> 16u)) / 65535.0;
+        base = textureSample(scene_tex, post_sampler, uv - correction);
+    }
     var c = base * frag.color;
     let af = i32(ap.x);
     let threshold = ap.y * 255.0;
     var visible = true;
     if (af == 0) { visible = false; }
-    else if (af == 1) { visible = base.a * 255.0 < threshold; }
-    else if (af == 2) { visible = base.a * 255.0 == threshold; }
-    else if (af == 3) { visible = base.a * 255.0 <= threshold; }
-    else if (af == 4) { visible = base.a * 255.0 > threshold; }
-    else if (af == 5) { visible = base.a * 255.0 != threshold; }
-    else if (af == 6) { visible = base.a * 255.0 >= threshold; }
+    else if (af == 1) { visible = c.a * 255.0 < threshold; }
+    else if (af == 2) { visible = c.a * 255.0 == threshold; }
+    else if (af == 3) { visible = c.a * 255.0 <= threshold; }
+    else if (af == 4) { visible = c.a * 255.0 > threshold; }
+    else if (af == 5) { visible = c.a * 255.0 != threshold; }
+    else if (af == 6) { visible = c.a * 255.0 >= threshold; }
     if (!visible) { discard; }
-    if (frag.normal.w > 0.0001) {
+    if (frag.normal.w > 0.0001 && dot(frag.normal.xyz, frag.normal.xyz) > 1e-10) {
         let nrm = normalize(frag.normal.xyz);
         let ld = normalize(vec3<f32>(-0.35, -0.70, 0.62));
         let ndl = max(dot(nrm, ld), 0.0);
@@ -158,7 +165,7 @@ fn fs_ssgi(frag: VOut) -> @location(0) vec4<f32> {
         acc += sample * vis;
         wsum += vis;
     }
-    return vec4<f32>(acc / max(wsum, 1.0), emission / 16.0);
+    return vec4<f32>(acc / max(wsum, 0.0001), emission / 16.0);
 }
 
 // AgX-inspired log encoding and sigmoid, with a Rec.709 working gamut.
@@ -184,14 +191,14 @@ fn agx_filmic(color: vec3<f32>) -> vec3<f32> {
 fn fs_final(frag: VOut) -> @location(0) vec4<f32> {
     let uv = frag.uvrhw.xy;
     let dims = textureDimensions(depth_tex);
-    let pix = vec2<u32>(uv * vec2<f32>(dims));
+    let pix = vec2<u32>(clamp(uv * vec2<f32>(dims), vec2<f32>(0.0), vec2<f32>(dims) - vec2<f32>(1.0)));
     let base = textureSample(scene_tex, post_sampler, uv).rgb;
     // A snapshot is already a finished display image, including UI.
     let weights = vec3<f32>(0.2126, 0.7152, 0.0722);
     var c = base;
 
 
-    if (post.depth.x == 0.0) {
+    if (post.depth.x == 0.0 || post.options.x < 2.0) {
         return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
@@ -316,8 +323,9 @@ fn fs_final(frag: VOut) -> @location(0) vec4<f32> {
         c = mix(c, colorful_film, 0.42);
         // A restrained film-like toe and midtone contrast, scaled by luminance
         // to retain hue and keep black and white neutral.
-        let y = dot(c, weights);
-        let contrast = y * (1.0 - y) * (y - 0.43) * 0.24;
+        let y = max(dot(c, weights), 0.0);
+        let curve_y = min(y, 1.0);
+        let contrast = curve_y * (1.0 - curve_y) * (curve_y - 0.43) * 0.24;
         c = max(c * ((y + contrast) / max(y, 0.0001)), vec3<f32>(0.0));
         let saturation = mix(1.05, 0.94, smoothstep(0.65, 1.0, y));
         c = mix(vec3<f32>(dot(c, weights)), c, saturation);
@@ -326,6 +334,6 @@ fn fs_final(frag: VOut) -> @location(0) vec4<f32> {
     c *= 1.0 - post.screen.w * smoothstep(0.28, 1.75, dot(q, q));
 
     let noise = fract(52.9829189 * fract(0.06711056 * frag.pos.x + 0.00583715 * frag.pos.y));
-    c += (noise - 0.5) / 255.0;
+    c += (noise - 0.5) / 255.0 * smoothstep(0.0, 0.01, max(c.r, max(c.g, c.b)));
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

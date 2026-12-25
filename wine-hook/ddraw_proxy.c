@@ -945,6 +945,64 @@ static int snap_gdi_into(uint8_t *dst, uint32_t w, uint32_t h) {
     return ok ? 1 : 0;
 }
 
+/* Publish only the latest front-buffer image without blocking DirectInput on
+   file I/O. The surface itself is still read on the game's calling thread. */
+typedef struct SnapJob { uint32_t w, h; size_t bytes; char path[1024]; uint8_t pixels[]; } SnapJob;
+static CRITICAL_SECTION g_snap_queue_lock;
+static HANDLE g_snap_event, g_snap_writer;
+static SnapJob *g_snap_pending;
+static LONG g_snap_write_failed;
+static DWORD WINAPI snap_writer_thread(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        WaitForSingleObject(g_snap_event, INFINITE);
+        EnterCriticalSection(&g_snap_queue_lock);
+        SnapJob *job = g_snap_pending;
+        g_snap_pending = NULL;
+        LeaveCriticalSection(&g_snap_queue_lock);
+        if (!job) continue;
+        char tmp[1100];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", job->path);
+        FILE *f = fopen(tmp, "wb");
+        int ok = 0;
+        if (f) {
+            static const char magic[8] = {'R','G','S','N','A','P','1',0};
+            ok = fwrite(magic, 1, 8, f) == 8 && fwrite(&job->w, 4, 1, f) == 1 &&
+                 fwrite(&job->h, 4, 1, f) == 1 && fwrite(job->pixels, 1, job->bytes, f) == job->bytes;
+            if (fclose(f) != 0) ok = 0;
+        }
+        if (ok) ok = MoveFileExA(tmp, job->path, MOVEFILE_REPLACE_EXISTING) != 0;
+        if (!ok) { DeleteFileA(tmp); InterlockedExchange(&g_snap_write_failed, 1); }
+        else {
+            g_snap_writes++;
+            if (g_snap_writes == 1 || (g_snap_writes % 50) == 0)
+                log_line("SNAP wrote #%lu %ux%u bytes=%zu", g_snap_writes, job->w, job->h, job->bytes);
+        }
+        free(job);
+    }
+}
+static int snap_submit(const char *path, uint32_t w, uint32_t h, size_t bytes) {
+    if (!g_snap_writer) {
+        InitializeCriticalSection(&g_snap_queue_lock);
+        g_snap_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (!g_snap_event) { DeleteCriticalSection(&g_snap_queue_lock); return 0; }
+        g_snap_writer = CreateThread(NULL, 0, snap_writer_thread, NULL, 0, NULL);
+        if (!g_snap_writer) { CloseHandle(g_snap_event); g_snap_event = NULL; DeleteCriticalSection(&g_snap_queue_lock); return 0; }
+    }
+    SnapJob *job = (SnapJob *)malloc(sizeof(*job) + bytes);
+    if (!job) return 0;
+    job->w = w; job->h = h; job->bytes = bytes;
+    snprintf(job->path, sizeof(job->path), "%s", path);
+    memcpy(job->pixels, g_snap_buf, bytes);
+    EnterCriticalSection(&g_snap_queue_lock);
+    SnapJob *old = g_snap_pending;
+    g_snap_pending = job;
+    LeaveCriticalSection(&g_snap_queue_lock);
+    free(old);
+    SetEvent(g_snap_event);
+    return 1;
+}
+
 static void snap_capture_once(void) {
     char path[1024];
     DWORD n = GetEnvironmentVariableA("ROGURE_WINE_SNAP_OUT", path, sizeof(path));
@@ -1010,29 +1068,15 @@ static void snap_capture_once(void) {
                     uint32_t gw = w, gh = h; (void)gw; (void)gh;
                     snap_gdi_into(g_snap_buf, w, h);
                 }
-                if (!g_snap_last || g_snap_lastsz != nb || memcmp(g_snap_last, g_snap_buf, nb) != 0) {
-                    char tmp[1100];
-                    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-                    FILE *f = fopen(tmp, "wb");
-                    if (f) {
-                        static const char magic[8] = {'R','G','S','N','A','P','1',0};
-                        uint32_t ww = w, hh = h;
-                        int ok = fwrite(magic, 1, 8, f) == 8 && fwrite(&ww, 4, 1, f) == 1 &&
-                                 fwrite(&hh, 4, 1, f) == 1 && fwrite(g_snap_buf, 1, nb, f) == nb;
-                        if (fclose(f) != 0) ok = 0;
-                        if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
-                            g_snap_writes++;
-                            if (g_snap_writes == 1 || (g_snap_writes % 50) == 0)
-                                log_line("SNAP wrote #%lu %ux%u bytes=%zu", g_snap_writes, w, h, nb);
-                            if (g_snap_lastsz != nb) {
-                                free(g_snap_last);
-                                g_snap_last = (uint8_t *)malloc(nb);
-                                g_snap_lastsz = g_snap_last ? nb : 0;
-                            }
-                            if (g_snap_last) memcpy(g_snap_last, g_snap_buf, nb);
-                        } else {
-                            DeleteFileA(tmp);
+                if (InterlockedExchange(&g_snap_write_failed, 0) || !g_snap_last ||
+                    g_snap_lastsz != nb || memcmp(g_snap_last, g_snap_buf, nb) != 0) {
+                    if (snap_submit(path, w, h, nb)) {
+                        if (g_snap_lastsz != nb) {
+                            free(g_snap_last);
+                            g_snap_last = (uint8_t *)malloc(nb);
+                            g_snap_lastsz = g_snap_last ? nb : 0;
                         }
+                        if (g_snap_last) memcpy(g_snap_last, g_snap_buf, nb);
                     }
                 }
                 return;
@@ -1061,7 +1105,7 @@ static void flush_scene_for_present(void) {
 __declspec(dllexport) void WINAPI RogurePoll(void) {
     static DWORD last_poll;
     DWORD now = GetTickCount();
-    if (now - last_poll < 32 || now - last_flip < 80) return;
+    if (now - last_poll < 16 || now - last_flip < 24) return;
     last_poll = now;
     if (g_in_frame && g_implicit_frame && g_scene_draws > 0 && now - g_last_scene_ms > 120) {
         cap_end();

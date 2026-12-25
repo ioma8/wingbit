@@ -3,18 +3,39 @@
 use crate::renderer::tex_desc;
 use crate::scene::TextureData;
 
-fn enlarge(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+fn enlarge(src: &[u8], w: usize, h: usize, clamp: bool) -> Vec<u8> {
     // Separable Catmull-Rom at +/- 1/4 texel, transposing after each pass.
-    fn pass(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    fn pass(src: &[u8], w: usize, h: usize, clamp: bool) -> Vec<u8> {
         let mut dst = vec![0; src.len() * 2];
         for y in 0..h {
             for x in 0..w {
                 let p = |i: usize, k: usize| src[4 * (y * w + i) + k] as i32;
                 for k in 0..4 {
-                    let a = p((x + w - 1) % w, k);
+                    let a = p(
+                        if clamp {
+                            x.saturating_sub(1)
+                        } else {
+                            (x + w - 1) % w
+                        },
+                        k,
+                    );
                     let b = p(x, k);
-                    let c = p((x + 1) % w, k);
-                    let d = p((x + 2) % w, k);
+                    let c = p(
+                        if clamp {
+                            (x + 1).min(w - 1)
+                        } else {
+                            (x + 1) % w
+                        },
+                        k,
+                    );
+                    let d = p(
+                        if clamp {
+                            (x + 2).min(w - 1)
+                        } else {
+                            (x + 2) % w
+                        },
+                        k,
+                    );
                     let out = |n: i32| ((n + 64) / 128).clamp(b.min(c), b.max(c)) as u8;
                     dst[4 * ((2 * x + 1) * h + y) + k] = out(-9 * a + 111 * b + 29 * c - 3 * d);
                     dst[4 * ((2 * x + 2) % (2 * w) * h + y) + k] =
@@ -22,9 +43,16 @@ fn enlarge(src: &[u8], w: usize, h: usize) -> Vec<u8> {
                 }
             }
         }
+        if clamp {
+            for y in 0..h {
+                for k in 0..4 {
+                    dst[4 * y + k] = src[4 * (y * w) + k];
+                }
+            }
+        }
         dst
     }
-    pass(&pass(src, w, h), h, 2 * w)
+    pass(&pass(src, w, h, clamp), h, 2 * w, clamp)
 }
 
 fn reduce(src: &[u8], w: usize, h: usize) -> Vec<u8> {
@@ -54,6 +82,7 @@ pub fn upload(
     queue: &wgpu::Queue,
     t: &TextureData,
     reconstructed: bool,
+    clamp: bool,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let scale = if !reconstructed && t.w.max(t.h) <= 256 {
         2
@@ -72,7 +101,7 @@ pub fn upload(
     desc.mip_level_count = w.max(h).ilog2() + 1;
     let tex = device.create_texture(&desc);
     let mut data = if scale == 2 {
-        enlarge(&t.pixels, t.w as usize, t.h as usize)
+        enlarge(&t.pixels, t.w as usize, t.h as usize, clamp)
     } else {
         Vec::new()
     };
@@ -119,7 +148,7 @@ mod tests {
         let color = [18, 83, 171, 209];
         for (w, h) in [(1, 1), (2, 8), (8, 1)] {
             let input = color.repeat(w * h);
-            assert_eq!(enlarge(&input, w, h), color.repeat(4 * w * h));
+            assert_eq!(enlarge(&input, w, h, false), color.repeat(4 * w * h));
             assert_eq!(
                 reduce(&input, w, h),
                 color.repeat((w / 2).max(1) * (h / 2).max(1))
@@ -128,9 +157,19 @@ mod tests {
     }
 
     #[test]
+    fn clamped_enlargement_does_not_wrap_opposite_edges() {
+        let input = [255, 0, 0, 255, 0, 0, 255, 255];
+        let clamped = enlarge(&input, 2, 1, true);
+        assert_eq!(&clamped[0..4], &input[0..4]);
+        assert_eq!(&clamped[12..16], &input[4..8]);
+        let repeating = enlarge(&input, 2, 1, false);
+        assert_ne!(&repeating[0..4], &input[0..4]);
+    }
+
+    #[test]
     fn cubic_edges_do_not_ring_or_swap_channels() {
         let input = [25, 0, 0, 255, 195, 0, 0, 255, 195, 0, 0, 255, 25, 0, 0, 255];
-        let output = enlarge(&input, 4, 1);
+        let output = enlarge(&input, 4, 1, false);
         for px in output.chunks_exact(4) {
             assert!((25..=195).contains(&px[0]));
             assert_eq!(px[1..], [0, 0, 255]);
