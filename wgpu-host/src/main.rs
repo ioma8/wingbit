@@ -114,6 +114,8 @@ struct WindowState {
     renderer: renderer::Renderer,
 }
 
+const WINDOW_TITLE: &str = "Rogue Squadron 3D — Rust + wgpu host";
+
 struct App {
     instance: wgpu::Instance,
     shared: SharedScene,
@@ -121,7 +123,7 @@ struct App {
     input: input::InputQueue,
     cursor_game: (i32, i32),
     window: Option<Arc<Window>>,
-    pointer_inside: bool,
+    precise_cursor: (f64, f64),
     pointer_captured: bool,
     window_focused: bool,
     source_size: (u32, u32),
@@ -299,7 +301,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Rogue Squadron 3D — Rust + wgpu host")
+            .with_title(WINDOW_TITLE)
             .with_inner_size(LogicalSize::new(640.0, 480.0))
             .with_resizable(true)
             .with_window_level(WindowLevel::AlwaysOnTop);
@@ -388,16 +390,11 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::Focused(true) => {
-                self.pointer_inside = true;
                 self.window_focused = true;
             }
             WindowEvent::Focused(false) => {
-                self.pointer_captured = false;
                 self.window_focused = false;
-                if let Some(window) = self.window.as_ref() {
-                    let _ = window.set_cursor_grab(CursorGrabMode::None);
-                    window.set_cursor_visible(true);
-                }
+                self.release_mouse();
                 for (i, down) in self.held_keys.iter_mut().enumerate() {
                     if std::mem::take(down) {
                         self.input.push(input::InputEvent {
@@ -407,19 +404,9 @@ impl ApplicationHandler for App {
                         });
                     }
                 }
-                for (i, down) in self.held_buttons.iter_mut().enumerate() {
-                    if std::mem::take(down) {
-                        self.input.push(input::InputEvent {
-                            kind: input::KIND_MOUSE_UP,
-                            a: i as u32,
-                            x: self.cursor_game.0,
-                            y: self.cursor_game.1,
-                            ..Default::default()
-                        });
-                    }
-                }
             }
             WindowEvent::CloseRequested => {
+                self.release_mouse();
                 if self.hide_sent {
                     self.set_hidden(false);
                 }
@@ -435,26 +422,16 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::CursorEntered { .. } => {
-                self.pointer_inside = true;
+            WindowEvent::CursorMoved { position, .. } if !self.pointer_captured => {
+                self.set_pointer_position(position.x, position.y);
             }
-            WindowEvent::CursorLeft { .. } => {
-                self.pointer_inside = false;
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                if self.pointer_inside && !self.pointer_captured {
-                    self.set_pointer_position(position.x, position.y);
-                    if self.window_focused
-                        && let Some(window) = self.window.as_ref()
-                        && window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
-                    {
-                        window.set_cursor_visible(false);
-                        self.pointer_captured = true;
-                    }
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::MouseInput { state, button, .. } if self.window_focused => {
                 if let Some(idx) = mouse_button_index(button).filter(|i| *i < 8) {
+                    if state == ElementState::Pressed {
+                        self.capture_mouse();
+                    } else if !self.held_buttons[idx as usize] {
+                        return;
+                    }
                     self.held_buttons[idx as usize] = state == ElementState::Pressed;
                     let (gx, gy) = self.cursor_game;
                     let kind = if state == ElementState::Pressed {
@@ -471,7 +448,7 @@ impl ApplicationHandler for App {
                     });
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, .. } if self.window_focused => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
@@ -488,6 +465,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.logical_key == Key::Named(NamedKey::F11) {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        self.release_mouse();
+                    }
+                    return;
+                }
                 if event.logical_key == Key::Named(NamedKey::F12) {
                     if event.state == ElementState::Pressed && !event.repeat {
                         self.hide_after_first = false;
@@ -531,15 +514,11 @@ impl ApplicationHandler for App {
         let scale = window.scale_factor();
         let sx = self.source_size.0 as f64 / (ws.config.width as f64 / scale);
         let sy = self.source_size.1 as f64 / (ws.config.height as f64 / scale);
-        let gx = (self.cursor_game.0 as f64 + delta.0 * sx)
-            .round()
-            .clamp(0.0, self.source_size.0.saturating_sub(1) as f64) as i32;
-        // AppKit's mouse deltaY is already positive downward, matching the
-        // game's Y axis.
-        let gy = (self.cursor_game.1 as f64 + delta.1 * sy)
-            .round()
-            .clamp(0.0, self.source_size.1.saturating_sub(1) as f64) as i32;
-        self.set_pointer_game(gx, gy);
+        let x = advance_axis(&mut self.precise_cursor.0, delta.0 * sx, self.source_size.0);
+        let y = advance_axis(&mut self.precise_cursor.1, delta.1 * sy, self.source_size.1);
+        if (x, y) != self.cursor_game {
+            self.set_pointer_game(x, y);
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -550,7 +529,64 @@ impl ApplicationHandler for App {
     }
 }
 
+// Retain subpixel motion, but discard excess travel at the game boundaries.
+fn advance_axis(position: &mut f64, delta: f64, size: u32) -> i32 {
+    *position = (*position + delta).clamp(0.0, size.saturating_sub(1) as f64);
+    position.round() as i32
+}
+
+#[test]
+fn captured_motion_accumulates_and_reverses_at_edges() {
+    let mut x = 0.0;
+    for _ in 0..4 {
+        advance_axis(&mut x, 0.25, 640);
+    }
+    assert_eq!(x, 1.0);
+    assert_eq!(advance_axis(&mut x, 900.0, 640), 639);
+    assert_eq!(advance_axis(&mut x, -1.0, 640), 638);
+    assert_eq!(advance_axis(&mut x, -900.0, 640), 0);
+}
+
 impl App {
+    fn capture_mouse(&mut self) {
+        if self.pointer_captured {
+            return;
+        }
+        let Some(window) = &self.window else { return };
+        if let Err(err) = window.set_cursor_grab(CursorGrabMode::Locked) {
+            eprintln!("Mouse lock unavailable, using window coordinates: {err}");
+            return;
+        }
+        self.precise_cursor = (self.cursor_game.0 as f64, self.cursor_game.1 as f64);
+        window.set_cursor_visible(false);
+        window.set_title(&format!("{WINDOW_TITLE} — F11 to release mouse"));
+        self.pointer_captured = true;
+    }
+
+    fn release_mouse(&mut self) {
+        if self.pointer_captured
+            && let Some(window) = &self.window
+        {
+            if let Err(err) = window.set_cursor_grab(CursorGrabMode::None) {
+                eprintln!("Failed to release mouse: {err}");
+            }
+            window.set_cursor_visible(true);
+            window.set_title(WINDOW_TITLE);
+            self.pointer_captured = false;
+        }
+        for (i, down) in self.held_buttons.iter_mut().enumerate() {
+            if std::mem::take(down) {
+                self.input.push(input::InputEvent {
+                    kind: input::KIND_MOUSE_UP,
+                    a: i as u32,
+                    x: self.cursor_game.0,
+                    y: self.cursor_game.1,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     fn set_pointer_game(&mut self, gx: i32, gy: i32) {
         self.cursor_game = (gx, gy);
         self.input.push(input::InputEvent {
@@ -756,7 +792,7 @@ fn main() {
         input,
         cursor_game: (0, 0),
         window: None,
-        pointer_inside: true,
+        precise_cursor: (0.0, 0.0),
         pointer_captured: false,
         window_focused: false,
         source_size: (640, 480),

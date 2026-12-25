@@ -17,6 +17,12 @@ The old timer could leave the host on a static backdrop. Flip alone missed the f
 
 These checks cover the first mission and selected controls. They do not establish full campaign compatibility, exact visual parity, or compatibility with unrelated games.
 
+## Startup and shutdown
+
+Run `./validation/rogue-startup.sh` from the repository root with Rogue Squadron closed. The check uses the normal launcher, waits for a positive 3D scene count, then interrupts the launcher and checks for processes still mapping the game executable, session helper or scene mailbox. Allow 90 seconds for the build and startup.
+
+On the M5 Pro with Wine Staging 11.7, five consecutive runs in a copied prefix and two in the normal prefix reached live scenes in 11–24 seconds. Four of those seven launches needed automatic recovery. Wine still sometimes failed during OpenGL initialization inside DirectDrawCreate. The launcher recovered without a prefix-wide shutdown.
+
 ## Renderer comparison
 
 Each pair uses the same scene stream at 1280 × 960. The revised renderer removes the synthetic particles, bloom, lens streaks and radial shafts. The highlight curve preserves color ratios, and the detail filter limits contrast changes at text edges. Menu snapshots bypass grading. A live flight check with the new renderer measured about 60 fps on the same Mac.

@@ -17,7 +17,15 @@ wgpu-host/target/release/rogure-wgpu-host --shm "$run/scene.shm" \
   --input "$run/input.shm" --snap "$run/snap.raw" --hide-wine
 ```
 
-The Wine proxy uses the corresponding Windows paths in ROGURE_WINE_SCENE_SHM, ROGURE_WINE_INPUT_SHM and ROGURE_WINE_SNAP_OUT. Wine normally maps the filesystem root to Z. The host uses physical drawable coordinates for both rendering and pointer scaling. F12 switches Wine visibility.
+The Wine proxy uses the corresponding Windows paths in ROGURE_WINE_SCENE_SHM, ROGURE_WINE_INPUT_SHM and ROGURE_WINE_SNAP_OUT. Wine normally maps the filesystem root to Z. The host uses physical drawable coordinates for both rendering and pointer scaling. Click inside the focused host to lock and hide the pointer. Relative motion keeps fractional pixels between events. F11 or switching apps releases the pointer and any held mouse buttons. Escape goes to the game. F12 switches Wine visibility.
+
+### Rogue Squadron session
+
+Use `./wine-hook/play.sh` for normal play. The manual host command above only starts the renderer. The launcher also builds [the session helper](../wine-hook/rogue-session.c) in the temporary session directory and starts it on a unique Wine desktop. The helper owns the game process handle, so it can stop just that game without shutting down the Wine prefix.
+
+The helper reads the executable path from `WINGBIT_GAME` and writes attempt timings to `WINGBIT_LOG`. The first `snap.raw` ends startup monitoring. If the game exits earlier or stalls for ten seconds, the helper waits for it to exit before trying again, up to six attempts total. Closing the host or interrupting the launcher creates the file named by `WINGBIT_STOP`. The helper then terminates its child and exits. Quit through the game menu to preserve progress.
+
+To diagnose a slow start, read `startup.log` in the session directory printed by the launcher. A timeout before the first snapshot can indicate the Wine Staging 11.7 DirectDraw initialization issue. Once a snapshot appears, the launcher leaves the game running even if the frame rate drops to zero in a static menu.
 
 The scene writer publishes an even sequence after writing the payload. The host acknowledges it after copying. If a frame is still outstanding, the writer drops the next frame. The renderer decodes transformed vertices, stage-zero textures and selected fixed-function states, then runs the WGSL post-processing passes. This is a subset of D3D3. Lighting, blending and effects can differ from Wine.
 
