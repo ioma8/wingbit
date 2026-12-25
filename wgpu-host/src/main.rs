@@ -1,4 +1,4 @@
-//! Rust + wgpu host for the Star Wars Rogue Squadron 3D scene stream.
+//! Rust + wgpu host for the render3d-output scene stream.
 //!
 //! This replaces metal/src/wine_host.mm. It consumes the same plain-Wine
 //! shared-memory scene mailbox and snap.raw menu snapshot, but every GPU call
@@ -6,6 +6,7 @@
 
 mod filter;
 mod input;
+mod pack;
 mod renderer;
 mod scene;
 
@@ -114,7 +115,7 @@ struct WindowState {
     renderer: renderer::Renderer,
 }
 
-const WINDOW_TITLE: &str = "Rogue Squadron 3D — Rust + wgpu host";
+const WINDOW_TITLE: &str = "Wingbit — Direct3D";
 
 struct App {
     instance: wgpu::Instance,

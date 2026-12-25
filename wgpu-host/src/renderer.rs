@@ -23,6 +23,7 @@ pub struct PostParams {
     screen: [f32; 4],
     grade: [f32; 4],
     depth: [f32; 4],
+    options: [f32; 4],
 }
 
 impl PostParams {
@@ -30,6 +31,7 @@ impl PostParams {
         Self {
             screen: [1.0 / w as f32, 1.0 / h as f32, 0.26, 0.095],
             grade: [0.96, 1.10, 0.52, 0.56],
+            options: [0.; 4],
             depth: [0.24, (h as f32 / 160.0).max(4.0), 0.055, 0.024],
         }
     }
@@ -67,14 +69,13 @@ struct Targets {
 
 struct CachedTexture {
     bind_group: wgpu::BindGroup,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
 }
 
 struct SnapshotCache {
     w: u32,
     h: u32,
     texture: wgpu::Texture,
-    view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
 }
 
@@ -110,6 +111,8 @@ pub struct Renderer {
 
     targets: Option<Targets>,
     globals: Globals,
+    pack: crate::pack::Pack,
+    stage: u8,
     texture_cache: HashMap<u64, CachedTexture>,
     snapshot_cache: Option<SnapshotCache>,
     white: CachedTexture,
@@ -194,7 +197,7 @@ fn content_hash(t: &TextureData) -> u64 {
     h = (h ^ t.w as u64).wrapping_mul(prime);
     h = (h ^ t.h as u64).wrapping_mul(prime);
     for c in t.pixels.chunks_exact(4) {
-        let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as u64;
+        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64;
         h = (h ^ v).wrapping_mul(prime);
     }
     h
@@ -543,7 +546,7 @@ impl Renderer {
             Self::create_tex_bg(&device, &bgl1, &dummy_views, &scene_sampler, &post_sampler);
         let white = CachedTexture {
             bind_group: white_bg,
-            _texture: white_tex,
+            texture: white_tex,
         };
 
         let mut r = Renderer {
@@ -565,6 +568,11 @@ impl Renderer {
             dummy_depth_view,
             targets: None,
             globals,
+            pack: crate::pack::Pack::new(),
+            stage: std::env::var("WINGBIT_STAGE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(9),
             texture_cache: HashMap::new(),
             snapshot_cache: None,
             white,
@@ -683,26 +691,39 @@ impl Renderer {
         });
     }
 
-    fn write_globals_scene(&mut self, dec: &Decoded) -> Result<(), String> {
+    fn write_globals_scene(&mut self, dec: &Decoded) -> Result<[f32; 4], String> {
         let count = dec.draws.len();
         if count > self.globals.alpha_capacity {
             return Err(format!("too many draws for alpha buffer: {count}"));
         }
         let stride = self.globals.alpha_stride as usize;
         let mut alpha = vec![0u8; count * stride];
+        let mut far = f32::INFINITY;
+        let mut near = 0.0_f32;
         for (i, d) in dec.draws.iter().enumerate() {
+            let vertices = &dec.vertices[d.first as usize..(d.first + d.count) as usize];
+            let kind = draw_kind(vertices, d.state.zwrite != 0, d.state.blend != 0);
+            if self.stage >= 6 && kind == 1.0 {
+                for v in vertices {
+                    let r = v.uvrhw[2];
+                    if r.is_finite() && r > 1e-8 {
+                        far = far.min(r);
+                        near = near.max(r);
+                    }
+                }
+            }
             let ap: [f32; 4] = [
                 d.state.alphafunc as f32,
                 d.state.alpharef as f32 / 255.0,
-                0.0,
-                0.0,
+                kind,
+                self.stage as f32,
             ];
             alpha[i * stride..i * stride + 16].copy_from_slice(bytemuck::bytes_of(&ap));
         }
         if !alpha.is_empty() {
             self.queue.write_buffer(&self.globals.alpha_buf, 0, &alpha);
         }
-        Ok(())
+        Ok(scene_options(self.stage as f32, far, near, dec.clear))
     }
 
     fn write_post_globals(&mut self, post: &PostParams) {
@@ -723,9 +744,8 @@ impl Renderer {
     /// Returns the index of a cached texture bind-group, if the texture index
     /// exists and has non-zero size. All GPU uploads for the frame happen here.
     fn upload_scene_textures(&mut self, scene: &Scene) -> Vec<Option<u64>> {
-        if self.texture_cache.len() > 800 {
-            self.texture_cache.clear();
-        }
+        // Large PNG overrides can consume the cache budget long before 800 slots.
+        // Keep the current frame resident even if it alone exceeds the budget.
         let mut result = Vec::with_capacity(scene.textures.len());
         let dummy_color = &self.dummy_color_view;
         let dummy_depth = &self.dummy_depth_view;
@@ -736,7 +756,13 @@ impl Renderer {
             }
             let key = content_hash(t);
             if !self.texture_cache.contains_key(&key) {
-                let (tex, view) = crate::filter::upload(&self.device, &self.queue, t);
+                let enhanced = self.pack.resolve(key, t);
+                let (tex, view) = crate::filter::upload(
+                    &self.device,
+                    &self.queue,
+                    enhanced.as_ref().unwrap_or(t),
+                    enhanced.is_some(),
+                );
                 let views = [&view, dummy_depth, dummy_color];
                 let bg = Self::create_tex_bg(
                     &self.device,
@@ -749,11 +775,20 @@ impl Renderer {
                     key,
                     CachedTexture {
                         bind_group: bg,
-                        _texture: tex,
+                        texture: tex,
                     },
                 );
             }
             result.push(Some(key));
+        }
+        let texels: u64 = self
+            .texture_cache
+            .values()
+            .map(|t| u64::from(t.texture.width()) * u64::from(t.texture.height()))
+            .sum();
+        if self.texture_cache.len() > 800 || texels > 96 * 1024 * 1024 {
+            let active: std::collections::HashSet<_> = result.iter().flatten().copied().collect();
+            self.texture_cache.retain(|key, _| active.contains(key));
         }
         result
     }
@@ -818,10 +853,11 @@ impl Renderer {
         if dec.draws.is_empty() {
             return Err("scene has no draws".into());
         }
-        self.write_globals_scene(&dec)?;
+        let options = self.write_globals_scene(&dec)?;
 
         let target = &self.targets.as_ref().unwrap().resolved;
-        let post = PostParams::defaults(target.width(), target.height());
+        let mut post = PostParams::defaults(target.width(), target.height());
+        post.options = options;
         self.write_post_globals(&post);
 
         let texture_keys = self.upload_scene_textures(scene);
@@ -971,7 +1007,6 @@ impl Renderer {
                 w: sw,
                 h: sh,
                 texture: t,
-                view: v,
                 bind_group: bg,
             });
         }
@@ -1001,8 +1036,6 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rogue snapshot"),
             });
-        let d = &self.dummy_color_view;
-        let dd = &self.dummy_depth_view;
         let final_bg = &cache.bind_group;
         let final_pipe = self
             .final_pipes
@@ -1013,4 +1046,53 @@ impl Renderer {
         self.frames_drawn += 1;
         Ok(())
     }
+}
+
+// Normalize reciprocal W across games without assuming a hardware Z convention.
+fn scene_options(stage: f32, far: f32, near: f32, clear: [f32; 4]) -> [f32; 4] {
+    if !far.is_finite() || near <= 2.0 * far {
+        return [stage, 0., 0., 0.];
+    }
+    let strength = ((near / far - 2.) / 4.).min(1.);
+    let light = clear[0] * 0.213 + clear[1] * 0.715 + clear[2] * 0.072;
+    [stage, far, strength, light.clamp(0., 1.)]
+}
+
+#[test]
+fn atmosphere_requires_perspective_range() {
+    for far in [f32::INFINITY, 1., 0.6] {
+        assert_eq!(scene_options(6., far, 1., [1.; 4]), [6., 0., 0., 0.]);
+    }
+    assert_eq!(scene_options(6., 0.01, 1., [0.; 4]), [6., 0.01, 1., 0.]);
+}
+
+// Keep screen-space layers and constant-depth backgrounds on the original path.
+// Use relative changes rather than assuming a particular projection or depth range.
+fn draw_kind(vertices: &[GpuVertex], writes_depth: bool, blended: bool) -> f32 {
+    let Some(first) = vertices.first() else {
+        return 0.0;
+    };
+    let varying = vertices.iter().skip(1).any(|v| {
+        (v.clip[2] - first.clip[2]).abs() > 0.000001
+            || (v.uvrhw[2] - first.uvrhw[2]).abs() > first.uvrhw[2].abs() * 0.0001
+    });
+    if writes_depth && varying {
+        1.0
+    } else if blended && !writes_depth && first.clip[2] > 0.0001 && first.clip[2] < 0.9999 {
+        2.0
+    } else {
+        0.0
+    }
+}
+#[test]
+fn separate_overlays_surfaces_and_translucent_effects() {
+    let mut v = [GpuVertex::zeroed(); 3];
+    assert_eq!(draw_kind(&v, false, true), 0.);
+    for a in &mut v {
+        a.clip[2] = 0.99;
+    }
+    assert_eq!(draw_kind(&v, true, false), 0.);
+    v[1].clip[2] = 0.97;
+    assert_eq!(draw_kind(&v, true, true), 1.);
+    assert_eq!(draw_kind(&v, false, true), 2.);
 }

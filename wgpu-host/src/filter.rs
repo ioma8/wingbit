@@ -53,8 +53,13 @@ pub fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     t: &TextureData,
+    reconstructed: bool,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let scale = if t.w.max(t.h) <= 256 { 2 } else { 1 };
+    let scale = if !reconstructed && t.w.max(t.h) <= 256 {
+        2
+    } else {
+        1
+    };
     let (mut w, mut h) = (t.w * scale, t.h * scale);
     let mut desc = tex_desc(
         "filtered scene texture",

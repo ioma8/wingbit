@@ -52,3 +52,37 @@ wgpu-host/target/release/rogure-wgpu-host --replay scene.bin frame.png
 ```
 
 Supply a render3d-output capture. The host renders to a 1280 × 960 texture and writes a PNG. No game data ships with the source.
+
+## Shared cinematic rendering
+
+Every game that supplies a compatible 3D scene stream uses the same effects. The renderer uses depth variation, reciprocal W, depth writes and blending to distinguish geometry, translucent effects and flat overlays. It draws the original sky and leaves menu snapshots alone. The classification is approximate, particularly for overlays that use depth. This does not add capture support for newer Direct3D APIs or extract geometry from screenshots.
+
+Use `WINGBIT_STAGE=2 ./wine-hook/play.sh` to stop after color grading. The same setting works with other launchers and `--replay`. Stages are cumulative.
+
+| Stage | Adds |
+| --- | --- |
+| 0 | Original renderer |
+| 1 | Alpha-aware texture sharpening using a wider mip sample |
+| 2 | Cool shadow fill and warm highlights |
+| 3 | Local relief from texture contrast |
+| 4 | Highlight boost for saturated translucent draws and blurred bloom |
+| 5 | Directional edge light from depth discontinuities |
+| 6 | Atmospheric perspective on distant geometry |
+| 7 | Multiscale thresholded highlight bloom |
+| 8 | Contrast-adaptive sharpening |
+| 9 (default) | AgX-inspired filmic tone mapping |
+
+Stage 6 estimates relative distance from reciprocal W on depth-writing surfaces each frame. Haze takes its brightness from the clear color and fades out for shallow depth ranges. Flat backdrops and overlays bypass it. Use `WINGBIT_STAGE=5` to disable haze. Stage 7 adds three bloom radii with a soft bright-pass threshold. Use stage 6 to compare without bloom. Stage 8 adds contrast-adaptive sharpening, bounded by neighboring colors to limit halos. Use stage 7 to disable it. Stage 9 applies an AgX-inspired log curve to the game colors. Use stage 8 for the previous tone mapping. Game input colors are display-referred, so this is an approximation rather than a scene-linear AgX pipeline.
+
+### Local PNG overrides
+
+Run these commands from the repository root in separate sessions. Quit normally after the textures you want have appeared.
+
+```sh
+WINGBIT_DUMP="$HOME/wingbit-originals" ./wine-hook/play.sh
+WINGBIT_PACK="$HOME/wingbit-hd" ./wine-hook/play.sh
+```
+
+The first command exports original textures on cache misses. Put your edited versions in the second directory with the same 16-digit hexadecimal filenames. Use static 8-bit RGBA PNGs with the original aspect ratio, up to 2048 pixels per axis. Preserve transparent edges. Keep exported game assets local.
+
+The host checks replacements on upload, before automatic reconstruction. Missing or invalid files fall back to built-in rendering. Restart to pick up edits. Omit both variables for the default profile, or use stage 0 without a pack for baseline comparisons.
