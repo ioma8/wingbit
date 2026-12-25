@@ -34,7 +34,7 @@ The launcher defaults to the ROGUE folder under C:\Games\Star Wars - Rogue Squad
 
 - For Star Wars Episode I: Racer run `./wine-hook/play-racer.sh`. It defaults to `C:\Games\Star Wars Episode I Racer` and uses `SWEP1RCR.EXE -i`; override the prefix or game directory with WINEPREFIX or ROGURE_RACER_DIR. The game's install path and CD-path registry values must already point at that folder.
 - Click inside the Rust window to capture the mouse. Press F11 or switch apps to release it. Click again to recapture. Escape skips the intro. Select a pilot, click Start and press Enter through the level and craft screens.
-- F12 toggles the Wine window. Use `./wine-hook/play.sh --show-wine` to start with both windows visible.
+- Press F10 to toggle fullscreen on the current monitor. Press F12 to toggle the Wine window. Use `./wine-hook/play.sh --show-wine` to start with both windows visible.
 - Quit from the game menu to save normally. Closing the Rogue Squadron host or interrupting its launcher stops that session's game process. Unsaved progress can be lost.
 - On Apple Silicon, Wine Staging 11.7 can stall or crash inside DirectDrawCreate. The Rogue Squadron launcher defaults to OpenGL 2.1 unless you set WINE_D3D_CONFIG. It uses a separate Wine desktop and disables the automatic debugger for this launch. It retries up to six attempts if the game exits or produces no snapshot within 10 seconds. Retries stop after the first snapshot. Check startup.log in the printed session directory and rogue_d3d7_proxy.log in the game folder for details.
 - Run `./validation/rogue-startup.sh` with the game closed to check live 3D frames and session cleanup. This launches the installed game and stops it during the intro.
@@ -49,4 +49,4 @@ The launcher defaults to the ROGUE folder under C:\Games\Star Wars - Rogue Squad
 | Generic 32-bit DirectDraw | Readable RGB primary surfaces | Optional legacy DirectInput proxy |
 | macOS window feed | One visible Wine window, including games outside DirectDraw | Original application |
 
-See [build, capture and replay instructions](wgpu-host/README.md). The DLL does not implement every Direct3D API. Raw Input, horizontal scrolling and controller emulation are outside the tested profile. The host reserves F11 and F12. The game, Wine libraries, scene captures and prebuilt proxies are excluded.
+See [build, capture and replay instructions](wgpu-host/README.md). The DLL does not implement every Direct3D API. Raw Input, horizontal scrolling and controller emulation are outside the tested profile. The host reserves F10, F11 and F12. The game, Wine libraries, scene captures and prebuilt proxies are excluded.

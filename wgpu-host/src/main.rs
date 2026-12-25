@@ -22,7 +22,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId, WindowLevel};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId, WindowLevel};
 
 const SHM_SIZE: usize = 64 * 1024 * 1024;
 const SHM_SEQ: usize = 8;
@@ -466,6 +466,19 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.logical_key == Key::Named(NamedKey::F10) {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        if let Some(window) = self.window.as_ref() {
+                            let fullscreen = if window.fullscreen().is_some() {
+                                None
+                            } else {
+                                Some(Fullscreen::Borderless(window.current_monitor()))
+                            };
+                            window.set_fullscreen(fullscreen);
+                        }
+                    }
+                    return;
+                }
                 if event.logical_key == Key::Named(NamedKey::F11) {
                     if event.state == ElementState::Pressed && !event.repeat {
                         self.release_mouse();

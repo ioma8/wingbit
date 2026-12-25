@@ -17,7 +17,7 @@ wgpu-host/target/release/rogure-wgpu-host --shm "$run/scene.shm" \
   --input "$run/input.shm" --snap "$run/snap.raw" --hide-wine
 ```
 
-The Wine proxy uses the corresponding Windows paths in ROGURE_WINE_SCENE_SHM, ROGURE_WINE_INPUT_SHM and ROGURE_WINE_SNAP_OUT. Wine normally maps the filesystem root to Z. The host uses physical drawable coordinates for both rendering and pointer scaling. Click inside the focused host to lock and hide the pointer. Relative motion keeps fractional pixels between events. F11 or switching apps releases the pointer and any held mouse buttons. Escape goes to the game. F12 switches Wine visibility.
+The Wine proxy uses the corresponding Windows paths in ROGURE_WINE_SCENE_SHM, ROGURE_WINE_INPUT_SHM and ROGURE_WINE_SNAP_OUT. Wine normally maps the filesystem root to Z. The host uses physical drawable coordinates for both rendering and pointer scaling. Click inside the focused host to lock and hide the pointer. Relative motion keeps fractional pixels between events. F10 toggles borderless fullscreen on the current monitor. F11 or switching apps releases the pointer and any held mouse buttons. Escape goes to the game. F12 switches Wine visibility.
 
 ### Rogue Squadron session
 
